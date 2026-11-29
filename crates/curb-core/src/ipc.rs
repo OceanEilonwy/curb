@@ -294,6 +294,22 @@ pub enum IpcRequest {
         relay_url: String,
         peer_ids: Vec<String>,
     },
+
+    // --- Built-in Updates (non-admin safe; uses hardcoded GITHUB_REPO) ---
+    /// Checks the hardcoded GitHub repository for the latest tagged release.
+    CheckForUpdate,
+    /// Downloads, verifies, and installs the latest tagged release from the hardcoded GitHub repository.
+    ApplyUpdate,
+}
+
+/// Result returned after [`IpcRequest::ApplyUpdate`] succeeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateApplyResult {
+    pub previous_version: String,
+    pub new_version: String,
+    pub service_restart_scheduled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_binary_staged_path: Option<String>,
 }
 
 /// Responses returned by `curb-service`.
@@ -346,6 +362,14 @@ pub enum IpcResponse {
     /// Presence statuses returned by [`IpcRequest::RelayCheckPresence`].
     RelayPresence {
         peers: Vec<crate::sync::PeerPresence>,
+    },
+    /// Latest tagged release status returned by [`IpcRequest::CheckForUpdate`].
+    UpdateStatus {
+        info: crate::update::UpdateInfo,
+    },
+    /// Result returned by [`IpcRequest::ApplyUpdate`].
+    UpdateApplied {
+        result: UpdateApplyResult,
     },
     Ok,
     Error {

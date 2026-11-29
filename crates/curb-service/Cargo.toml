@@ -28,3 +28,6 @@ windows-service.workspace = true
 curb-linux = { path = "../adaptors/linux" }
 curb-nftables = { path = "../adaptors/nftables" }
 libc.workspace = true
+
+[dev-dependencies]
+curb-core = { path = "../curb-core", features = ["test-update-mock"] }

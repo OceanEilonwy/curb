@@ -466,6 +466,9 @@ impl LocalStandardRuntime {
                 message: "Remote admin & sync hosting requires Full Protection (Curb service)."
                     .into(),
             },
+            IpcRequest::CheckForUpdate | IpcRequest::ApplyUpdate => IpcResponse::Error {
+                message: "Updates in Standard Mode are handled directly by the Curb app.".into(),
+            },
         }
     }
 

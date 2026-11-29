@@ -126,6 +126,12 @@ enum Commands {
         #[arg(long)]
         service_bin: Option<PathBuf>,
     },
+    /// Check for and install tagged Curb updates from the hardcoded GitHub repository (non-admin safe).
+    Update {
+        /// Only check whether a newer tagged release is available without installing it.
+        #[arg(long)]
+        check: bool,
+    },
     /// Stop and unregister Curb's system service and clean up applied config.
     Uninstall {
         /// Also remove all saved Curb data (/var/lib/curb, /var/log/curb, %ProgramData%\Curb, and per-user data).
@@ -545,6 +551,13 @@ fn main() {
             }
         }
 
+        Commands::Update { check } => {
+            if let Err(e) = run_update(check) {
+                eprintln!("Update failed: {e}");
+                std::process::exit(1);
+            }
+        }
+
         Commands::Uninstall { purge, user_only } => {
             #[cfg(windows)]
             {
@@ -697,6 +710,146 @@ fn reset_data_dir(data_dir: &Path, adaptors: Option<&CliAdaptors>) {
         if file.exists() {
             let _ = std::fs::remove_file(&file);
         }
+    }
+}
+
+fn run_update(check_only: bool) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to initialize async runtime: {e}"))?;
+
+    rt.block_on(async move {
+        // 1. Prefer delegating to `curb-service` over local IPC so non-admin users in
+        //    Full Protection mode can update system binaries securely without elevation.
+        match try_cli_ipc(curb_core::ipc::IpcRequest::CheckForUpdate).await {
+            Ok(curb_core::ipc::IpcResponse::UpdateStatus { info }) => {
+                print_update_info(&info);
+                if check_only || !info.update_available {
+                    return Ok(());
+                }
+                println!("Downloading and verifying {} via curb-service...", info.tag_name);
+                match try_cli_ipc(curb_core::ipc::IpcRequest::ApplyUpdate).await? {
+                    curb_core::ipc::IpcResponse::UpdateApplied { result } => {
+                        println!(
+                            "Updated Curb from v{} to v{}.",
+                            result.previous_version, result.new_version
+                        );
+                        if result.service_restart_scheduled {
+                            println!("curb-service restart scheduled.");
+                        }
+                        return Ok(());
+                    }
+                    curb_core::ipc::IpcResponse::Error { message } => return Err(message),
+                    other => {
+                        return Err(format!("Unexpected IPC response: {other:?}"));
+                    }
+                }
+            }
+            Ok(curb_core::ipc::IpcResponse::Error { message }) => return Err(message),
+            Ok(_) => {}
+            Err(_) => {
+                // `curb-service` is not running (e.g., Standard Mode or uninstalled).
+                // Fall back to direct update against the hardcoded GitHub repository.
+            }
+        }
+
+        let info = curb_core::update::check_for_update()
+            .await
+            .map_err(|e| e.to_string())?;
+        print_update_info(&info);
+        if check_only || !info.update_available {
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Cannot locate current executable: {e}"))?;
+        let target_dir = exe
+            .parent()
+            .ok_or_else(|| "Cannot determine installation directory.".to_string())?;
+
+        println!("Downloading and verifying {}...", info.tag_name);
+        match curb_core::update::apply_local_update_in_dir(target_dir).await {
+            Ok(updated) => {
+                println!(
+                    "Updated Curb from v{} to v{}.",
+                    updated.current_version, updated.latest_version
+                );
+                Ok(())
+            }
+            Err(curb_core::CurbError::Io(e))
+                if e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                Err(format!(
+                    "Permission denied writing to {} (curb-service is not running). \
+                     Run with elevated privileges or start curb-service first.",
+                    target_dir.display()
+                ))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+fn print_update_info(info: &curb_core::update::UpdateInfo) {
+    println!("Repository:      https://github.com/{}", info.repo);
+    println!("Current version: v{}", info.current_version);
+    println!("Latest release:  {} (v{})", info.tag_name, info.latest_version);
+    if info.update_available {
+        println!("Status:          Update available!");
+    } else {
+        println!("Status:          Up to date.");
+    }
+}
+
+async fn try_cli_ipc(
+    req: curb_core::ipc::IpcRequest,
+) -> Result<curb_core::ipc::IpcResponse, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let client = ClientOptions::new()
+            .open(curb_core::ipc::WINDOWS_PIPE_NAME)
+            .map_err(|e| format!("IPC connect failed: {e}"))?;
+        let (reader, mut writer) = tokio::io::split(client);
+        writer
+            .write_all(format!("{payload}\n").as_bytes())
+            .await
+            .map_err(|e| format!("IPC write failed: {e}"))?;
+        let mut line = String::new();
+        let mut buf = BufReader::new(reader);
+        buf.read_line(&mut line)
+            .await
+            .map_err(|e| format!("IPC read failed: {e}"))?;
+        serde_json::from_str::<curb_core::ipc::IpcResponse>(line.trim())
+            .map_err(|e| format!("Malformed IPC response: {e}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        use tokio::net::UnixStream;
+        let stream = match UnixStream::connect(curb_core::ipc::LINUX_UNIX_SOCKET_PATH).await {
+            Ok(s) => s,
+            Err(_) => UnixStream::connect(curb_core::ipc::DEV_UNIX_SOCKET_PATH)
+                .await
+                .map_err(|e| format!("IPC connect failed: {e}"))?,
+        };
+        let (reader, mut writer) = tokio::io::split(stream);
+        writer
+            .write_all(format!("{payload}\n").as_bytes())
+            .await
+            .map_err(|e| format!("IPC write failed: {e}"))?;
+        let mut line = String::new();
+        let mut buf = BufReader::new(reader);
+        buf.read_line(&mut line)
+            .await
+            .map_err(|e| format!("IPC read failed: {e}"))?;
+        serde_json::from_str::<curb_core::ipc::IpcResponse>(line.trim())
+            .map_err(|e| format!("Malformed IPC response: {e}"))
     }
 }
 

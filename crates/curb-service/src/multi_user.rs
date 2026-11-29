@@ -40,6 +40,10 @@ pub struct MultiUserHub {
 }
 
 impl MultiUserHub {
+    pub fn root_data_dir(&self) -> &std::path::Path {
+        &self.root_data_dir
+    }
+
     pub fn open(root_data_dir: PathBuf, adaptors: ServiceAdaptors) -> curb_core::Result<Self> {
         let reconcile_notify = Arc::new(Notify::new());
         let dns_refresh_notify = Arc::new(Notify::new());

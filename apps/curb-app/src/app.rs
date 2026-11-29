@@ -561,8 +561,15 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
     });
 
     // Settings
+    win.set_app_version(env!("CARGO_PKG_VERSION").into());
+    win.set_update_repo(curb_core::update::GITHUB_REPO.into());
     win.on_upgrade_to_full(move || with_controller(gen_id, |c| c.handle_upgrade_to_full()));
     win.on_uninstall_service(move || with_controller(gen_id, |c| c.handle_uninstall_service()));
+    win.on_check_for_updates(move || with_controller(gen_id, |c| c.handle_check_for_updates()));
+    win.on_apply_update(move || with_controller(gen_id, |c| c.handle_apply_update()));
+    win.on_restart_after_update(move || {
+        with_controller(gen_id, |c| c.handle_restart_after_update())
+    });
     win.on_toggle_theme(move || with_controller(gen_id, |c| c.handle_toggle_theme()));
     win.on_set_mode(move |m| with_controller(gen_id, |c| c.handle_set_mode(m)));
     win.on_toggle_baseline_dhcp(move || {
@@ -2429,6 +2436,97 @@ impl AppController {
                 });
             });
         });
+    }
+
+    fn handle_check_for_updates(&mut self) {
+        let Some(win) = self.window() else { return };
+        if win.get_update_checking() || win.get_update_applying() {
+            return;
+        }
+        win.set_update_checking(true);
+        win.set_update_status_text("Checking GitHub releases…".into());
+
+        let gen_id = self.gen_id;
+        let backend = self.backend.clone();
+        self.backend.spawn(async move {
+            let res = backend.check_for_update().await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    let Some(w) = c.window() else { return };
+                    w.set_update_checking(false);
+                    match res {
+                        Ok(info) => {
+                            w.set_update_available(info.update_available);
+                            w.set_update_latest_version(info.latest_version.clone().into());
+                            if info.update_available {
+                                w.set_update_status_text(
+                                    format!(
+                                        "New tagged release available: {} (v{})",
+                                        info.tag_name, info.latest_version
+                                    )
+                                    .into(),
+                                );
+                            } else {
+                                w.set_update_status_text(
+                                    format!("Up to date (v{}).", info.current_version).into(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            w.set_update_available(false);
+                            w.set_update_status_text(format!("Update check failed: {e}").into());
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_apply_update(&mut self) {
+        let Some(win) = self.window() else { return };
+        if win.get_update_applying() || win.get_update_checking() {
+            return;
+        }
+        win.set_update_applying(true);
+        win.set_update_status_text("Downloading and verifying release…".into());
+
+        let gen_id = self.gen_id;
+        let backend = self.backend.clone();
+        self.backend.spawn(async move {
+            let res = backend.apply_update().await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    let Some(w) = c.window() else { return };
+                    w.set_update_applying(false);
+                    match res {
+                        Ok(new_version) => {
+                            w.set_update_available(false);
+                            w.set_update_restart_required(true);
+                            w.set_update_status_text(
+                                format!(
+                                    "Updated to v{new_version}. Restart Curb to launch the new version."
+                                )
+                                .into(),
+                            );
+                            c.show_toast(format!("Updated Curb to v{new_version}"));
+                        }
+                        Err(e) => {
+                            w.set_update_status_text(format!("Update failed: {e}").into());
+                            c.show_toast(e);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_restart_after_update(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            if std::process::Command::new(&exe).spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+        self.show_toast("Please close and reopen Curb to finish updating.");
     }
 
     fn handle_toggle_pw_form(&mut self) {

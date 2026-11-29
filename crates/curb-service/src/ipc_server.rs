@@ -30,7 +30,7 @@ pub async fn run_ipc_server(
 
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 
-async fn handle_stream<S>(stream: S, engine: ServiceEngine)
+async fn handle_stream<S>(stream: S, engine: ServiceEngine, root_data_dir: std::path::PathBuf)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -133,6 +133,18 @@ where
                     message: e.to_string(),
                 },
             },
+            Ok(IpcRequest::CheckForUpdate) => {
+                match crate::updater::handle_check_for_update().await {
+                    Ok(info) => IpcResponse::UpdateStatus { info },
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            Ok(IpcRequest::ApplyUpdate) => {
+                match crate::updater::handle_apply_update(root_data_dir.clone()).await {
+                    Ok(result) => IpcResponse::UpdateApplied { result },
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
             Ok(req) => {
                 let eng = engine.clone();
                 tokio::task::spawn_blocking(move || eng.handle_request(req))
@@ -275,8 +287,9 @@ async fn run_windows_pipe_server(
                         .unwrap_or_else(|_| hub.fallback_engine().clone()),
                     None => hub.fallback_engine().clone(),
                 };
+                let root_dir = hub.root_data_dir().to_path_buf();
                 tokio::spawn(async move {
-                    handle_stream(connected, eng).await;
+                    handle_stream(connected, eng, root_dir).await;
                 });
             }
         }
@@ -328,8 +341,9 @@ async fn run_unix_socket_server(
                             }
                             Err(_) => hub.fallback_engine().clone(),
                         };
+                        let root_dir = hub.root_data_dir().to_path_buf();
                         tokio::spawn(async move {
-                            handle_stream(stream, eng).await;
+                            handle_stream(stream, eng, root_dir).await;
                         });
                     }
                     Err(e) => tracing::warn!("IPC accept error: {e}"),
@@ -350,8 +364,9 @@ mod tests {
         let engine = ServiceEngine::new(dir.clone()).unwrap();
 
         let (mut client, server) = tokio::io::duplex(512 * 1024);
+        let dir_clone = dir.clone();
         let srv_task = tokio::spawn(async move {
-            handle_stream(server, engine).await;
+            handle_stream(server, engine, dir_clone).await;
         });
 
         let huge = vec![b'a'; MAX_IPC_LINE_BYTES + 1024];

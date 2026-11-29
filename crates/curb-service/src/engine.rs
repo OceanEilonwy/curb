@@ -1760,8 +1760,10 @@ impl ServiceEngine {
             IpcRequest::RelayForward { .. }
             | IpcRequest::RelayFetchInvite { .. }
             | IpcRequest::RelayClaimInvite { .. }
-            | IpcRequest::RelayCheckPresence { .. } => IpcResponse::Error {
-                message: "Relay proxy requests are only supported over local IPC.".into(),
+            | IpcRequest::RelayCheckPresence { .. }
+            | IpcRequest::CheckForUpdate
+            | IpcRequest::ApplyUpdate => IpcResponse::Error {
+                message: "This request is only supported over local IPC.".into(),
             },
         }
     }

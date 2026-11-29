@@ -498,6 +498,80 @@ impl CurbBackend {
             .map_err(|e| format!("Internal error: {e}"))?
     }
 
+    pub async fn check_for_update(&self) -> Result<curb_core::update::UpdateInfo, String> {
+        if self.demo.is_some() {
+            let ver = env!("CARGO_PKG_VERSION").to_string();
+            return Ok(curb_core::update::UpdateInfo {
+                repo: curb_core::update::GITHUB_REPO.to_string(),
+                current_version: ver.clone(),
+                latest_version: ver.clone(),
+                tag_name: format!("v{ver}"),
+                update_available: false,
+                release_url: format!("https://github.com/{}", curb_core::update::GITHUB_REPO),
+                release_notes: String::new(),
+                asset_name: None,
+                asset_download_url: None,
+                asset_size: None,
+                asset_sha256: None,
+                checksum_asset_url: None,
+            });
+        }
+
+        match ipc_client::send_request(&IpcRequest::CheckForUpdate).await {
+            Ok(IpcResponse::UpdateStatus { info }) => Ok(info),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(_) => Err("Unexpected response from curb-service".into()),
+            Err(_) => curb_core::update::check_for_update()
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn apply_update(&self) -> Result<String, String> {
+        if self.demo.is_some() {
+            return Err("Updates are disabled in demo mode.".into());
+        }
+
+        match ipc_client::send_request(&IpcRequest::ApplyUpdate).await {
+            Ok(IpcResponse::UpdateApplied { result }) => {
+                #[cfg(windows)]
+                if let Some(staged_app) = result.app_binary_staged_path.as_deref() {
+                    if let Ok(cur_exe) = std::env::current_exe() {
+                        let staged = std::path::Path::new(staged_app);
+                        if staged.exists() && staged != cur_exe {
+                            // Best-effort copy for per-user %LOCALAPPDATA%\Curb\curb-app.exe;
+                            // All-Users Program Files installs are already updated by curb-service.
+                            let _ = curb_core::update::replace_binary(staged, &cur_exe);
+                        }
+                    }
+                }
+                Ok(result.new_version)
+            }
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(_) => Err("Unexpected response from curb-service".into()),
+            Err(_) => {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("Cannot locate curb-app executable: {e}"))?;
+                let target_dir = exe
+                    .parent()
+                    .ok_or_else(|| "Cannot determine installation directory.".to_string())?;
+                match curb_core::update::apply_local_update_in_dir(target_dir).await {
+                    Ok(info) => Ok(info.latest_version),
+                    Err(curb_core::CurbError::Io(e))
+                        if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        Err(format!(
+                            "Permission denied updating {} (curb-service is not running). \
+                             Run `sudo curb-cli update` or update via your package manager.",
+                            target_dir.display()
+                        ))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
+    }
+
     pub async fn setup_standard_mode(
         &self,
         password: String,

@@ -5,6 +5,7 @@ mod linux;
 mod multi_user;
 mod p2p_host;
 mod playtime_loop;
+mod updater;
 mod windows;
 
 use std::net::SocketAddr;
@@ -226,6 +227,12 @@ async fn run_service_runtime(
 ) {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     info!("Starting curb-service with data dir: {}", data_dir.display());
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            curb_core::update::cleanup_old_binaries(dir);
+        }
+    }
+    curb_core::update::cleanup_old_binaries(&data_dir.join("bin"));
 
     let adaptors = build_service_adaptors();
     let hub = match MultiUserHub::open(data_dir.clone(), adaptors) {

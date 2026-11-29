@@ -134,6 +134,14 @@ export component MainWindow inherits Window {
     in property <bool> busy-baseline: false;
     in property <bool> upgrading: false;
     in property <bool> uninstalling: false;
+    in property <string> app-version: "";
+    in property <string> update-repo: "";
+    in property <bool> update-checking: false;
+    in property <bool> update-applying: false;
+    in property <bool> update-available: false;
+    in property <string> update-latest-version: "";
+    in property <string> update-status-text: "";
+    in property <bool> update-restart-required: false;
     in-out property <bool> pw-open: false;
     in-out property <string> pw-current: "";
     in-out property <string> pw-new: "";
@@ -275,6 +283,9 @@ export component MainWindow inherits Window {
     // Settings callbacks
     callback upgrade-to-full();
     callback uninstall-service();
+    callback check-for-updates();
+    callback apply-update();
+    callback restart-after-update();
     callback toggle-theme();
     callback set-mode(int);
     callback toggle-baseline-dhcp();
@@ -1013,6 +1024,14 @@ export component MainWindow inherits Window {
                     busy-baseline: root.busy-baseline;
                     upgrading: root.upgrading;
                     uninstalling: root.uninstalling;
+                    app-version: root.app-version;
+                    update-repo: root.update-repo;
+                    update-checking: root.update-checking;
+                    update-applying: root.update-applying;
+                    update-available: root.update-available;
+                    update-latest-version: root.update-latest-version;
+                    update-status-text: root.update-status-text;
+                    update-restart-required: root.update-restart-required;
                     pw-open <=> root.pw-open;
                     current-pw <=> root.pw-current;
                     new-pw <=> root.pw-new;
@@ -1044,6 +1063,9 @@ export component MainWindow inherits Window {
                     require-unlock => { root.open-unlock(); }
                     upgrade-to-full => { root.upgrade-to-full(); }
                     uninstall-service => { root.uninstall-service(); }
+                    check-for-updates => { root.check-for-updates(); }
+                    apply-update => { root.apply-update(); }
+                    restart-after-update => { root.restart-after-update(); }
                     toggle-theme => { root.toggle-theme(); }
                     set-mode(m) => { root.set-mode(m); }
                     toggle-baseline-dhcp => { root.toggle-baseline-dhcp(); }

@@ -31,6 +31,12 @@ fn main() {
         return;
     }
 
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            curb_core::update::cleanup_old_binaries(dir);
+        }
+    }
+
     let backend = CurbBackend::new(demo_mode);
     backend.maybe_autostart_standard_proxy();
 

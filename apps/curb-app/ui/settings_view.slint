@@ -23,6 +23,16 @@ export component SettingsView inherits CurbScrollView {
     in property <bool> upgrading: false;
     in property <bool> uninstalling: false;
 
+    // Built-in Updates (hardcoded GitHub repo, non-admin safe)
+    in property <string> app-version: "";
+    in property <string> update-repo: "";
+    in property <bool> update-checking: false;
+    in property <bool> update-applying: false;
+    in property <bool> update-available: false;
+    in property <string> update-latest-version: "";
+    in property <string> update-status-text: "";
+    in property <bool> update-restart-required: false;
+
     in-out property <bool> pw-open: false;
     in-out property <string> current-pw: "";
     in-out property <string> new-pw: "";
@@ -62,6 +72,9 @@ export component SettingsView inherits CurbScrollView {
     callback require-unlock();
     callback upgrade-to-full();
     callback uninstall-service();
+    callback check-for-updates();
+    callback apply-update();
+    callback restart-after-update();
     callback toggle-theme();
     callback set-mode(int);
     callback toggle-baseline-dhcp();
@@ -1831,6 +1844,148 @@ export component SettingsView inherits CurbScrollView {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Updates (accessible to non-admins; hardcoded GitHub repository)
+    Rectangle {
+        border-radius: 12px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+
+                    Text {
+                        text: "Updates";
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Current: v" + root.app-version + " · Source: github.com/" + root.update-repo;
+                        color: Theme.text-sec;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 0;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: chk-upd-ta.has-hover && !root.update-checking && !root.update-applying ? Theme.card-hover : Theme.sub;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    opacity: !root.update-checking && !root.update-applying ? 1.0 : 0.55;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        if root.update-checking: LoadingDots {
+                            color: Theme.text;
+                            dot-size: 3.5px;
+                        }
+                        Text {
+                            text: root.update-checking ? "Checking…" : "Check for Updates";
+                            color: Theme.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    chk-upd-ta := TouchArea {
+                        enabled: !root.update-checking && !root.update-applying;
+                        mouse-cursor: self.enabled ? pointer : default;
+                        clicked => { root.check-for-updates(); }
+                    }
+                }
+            }
+
+            if root.update-status-text != "": Text {
+                text: root.update-status-text;
+                color: root.update-available ? Theme.accent : Theme.text-sec;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            if root.update-available && !root.update-restart-required: HorizontalLayout {
+                alignment: start;
+
+                Rectangle {
+                    height: 32px;
+                    border-radius: 8px;
+                    background: apply-upd-ta.has-hover && !root.update-applying ? Theme.accent-hover : Theme.accent;
+                    opacity: !root.update-applying ? 1.0 : 0.6;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        if root.update-applying: LoadingDots {
+                            color: #FFFFFF;
+                            dot-size: 3.5px;
+                        }
+                        Text {
+                            text: root.update-applying
+                                ? "Installing Update…"
+                                : "Update to v" + root.update-latest-version;
+                            color: #FFFFFF;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    apply-upd-ta := TouchArea {
+                        enabled: !root.update-applying && !root.update-checking;
+                        mouse-cursor: self.enabled ? pointer : default;
+                        clicked => { root.apply-update(); }
+                    }
+                }
+            }
+
+            if root.update-restart-required: HorizontalLayout {
+                alignment: start;
+
+                Rectangle {
+                    height: 32px;
+                    border-radius: 8px;
+                    background: restart-upd-ta.has-hover ? Theme.accent-hover : Theme.accent;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: "Restart Curb";
+                            color: #FFFFFF;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    restart-upd-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.restart-after-update(); }
                     }
                 }
             }
