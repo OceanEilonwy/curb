@@ -1085,15 +1085,21 @@ mod tests {
 
         // Close ws2 -> now offline with last_seen_at preserved
         let _ = ws2.close(None).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let pres2: PresenceInfo = client
-            .get(format!("{base}/v1/presence/{host_id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let pres2 = loop {
+            let info: PresenceInfo = client
+                .get(format!("{base}/v1/presence/{host_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !info.online || tokio::time::Instant::now() >= deadline {
+                break info;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(!pres2.online);
         assert!(pres2.last_seen_at.is_some());
     }

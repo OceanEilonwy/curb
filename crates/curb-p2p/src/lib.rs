@@ -90,12 +90,21 @@ mod tests {
             }),
         ));
 
-        // Give host a brief moment to register on relay
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-
-        assert!(check_peer_online(&friend_id, &relay_url, &host_peer_id)
-            .await
-            .unwrap());
+        // Wait for the host to finish WebSocket auth & registration on the relay.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if check_peer_online(&friend_id, &relay_url, &host_peer_id)
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "host peer did not register as online on relay within 5s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
 
         let resp = send_remote_request(
             &friend_id,

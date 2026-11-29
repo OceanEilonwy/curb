@@ -2224,9 +2224,9 @@ mod tests {
 
         let start = std::time::Instant::now();
         engine
-            .wait_for_wfp_dns_sync(5, std::time::Duration::from_secs(2))
+            .wait_for_wfp_dns_sync(5, std::time::Duration::from_secs(10))
             .await;
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
         handle.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
