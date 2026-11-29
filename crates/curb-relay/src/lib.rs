@@ -13,8 +13,6 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
-use rand::rngs::OsRng;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
@@ -410,10 +408,10 @@ async fn perform_ws_auth(
         .map_err(|_| "peer_id must be 32 bytes")?;
     let peer_pub = PublicKey::from(peer_arr);
 
-    let server_sk = StaticSecret::random_from_rng(OsRng);
+    let server_sk = StaticSecret::random_from_rng(&mut rand::rng());
     let server_pub = PublicKey::from(&server_sk);
     let mut nonce_bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    rand::fill(&mut nonce_bytes);
     let nonce = hex::encode(nonce_bytes);
 
     let challenge = RelayMessage::AuthChallenge {
@@ -1001,7 +999,7 @@ mod tests {
         let base = spawn_test_relay(RelayConfig::default()).await;
         let ws_base = base.replacen("http://", "ws://", 1);
 
-        let host_sk = StaticSecret::random_from_rng(OsRng);
+        let host_sk = StaticSecret::random_from_rng(&mut rand::rng());
         let host_pub = PublicKey::from(&host_sk);
         let host_id = hex::encode(host_pub.as_bytes());
 

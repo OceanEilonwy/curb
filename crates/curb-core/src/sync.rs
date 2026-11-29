@@ -1,8 +1,7 @@
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
+use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -286,12 +285,12 @@ pub fn encrypt_invite_descriptor(code: &str, desc: &InviteDescriptor) -> Result<
     let key = invite_aead_key(code);
     let cipher = XChaCha20Poly1305::new((&key).into());
     let mut nonce_bytes = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    rand::fill(&mut nonce_bytes);
+    let nonce = XNonce::from(nonce_bytes);
 
     let plaintext = serde_json::to_vec(desc)?;
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
+        .encrypt(&nonce, plaintext.as_ref())
         .map_err(|_| CurbError::Config("Failed to encrypt invite descriptor".into()))?;
 
     let mut out = Vec::with_capacity(24 + ciphertext.len());
@@ -310,9 +309,12 @@ pub fn decrypt_invite_descriptor(code: &str, blob: &[u8]) -> Result<InviteDescri
     let (nonce_bytes, ciphertext) = blob.split_at(24);
     let key = invite_aead_key(code);
     let cipher = XChaCha20Poly1305::new((&key).into());
-    let nonce = XNonce::from_slice(nonce_bytes);
+    let nonce_arr: [u8; 24] = nonce_bytes
+        .try_into()
+        .map_err(|_| CurbError::Config("Invalid invite descriptor nonce".into()))?;
+    let nonce = XNonce::from(nonce_arr);
 
-    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| {
+    let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| {
         CurbError::Auth("Invalid invite code or corrupted invite data.".into())
     })?;
     Ok(serde_json::from_slice(&plaintext)?)
@@ -374,7 +376,7 @@ impl RemoteSyncConfig {
     /// Creates a fresh local sync config with a random 256-bit group key.
     pub fn new_default(device_name: impl Into<String>) -> Self {
         let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
+        rand::fill(&mut key);
         Self {
             device_name: device_name.into(),
             relay_url: String::new(),
@@ -448,7 +450,7 @@ pub fn backup_slot_id(group_key: &[u8; 32]) -> String {
 /// Computes an HMAC-SHA256 write proof authenticating `PUT /v1/backup/{slot_id}`.
 pub fn backup_write_signature(group_key: &[u8; 32], revision: u64, ciphertext: &[u8]) -> String {
     let write_key = blake3::keyed_hash(group_key, b"curb-backup-write-key-v1");
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(write_key.as_bytes())
+    let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(write_key.as_bytes())
         .expect("HMAC accepts any key length");
     mac.update(&revision.to_be_bytes());
     mac.update(ciphertext);
@@ -461,12 +463,12 @@ pub fn encrypt_sync_bundle(group_key: &[u8; 32], bundle: &SyncBundle) -> Result<
     let enc_key = blake3::keyed_hash(group_key, b"curb-backup-aead-key-v1");
     let cipher = XChaCha20Poly1305::new(enc_key.as_bytes().into());
     let mut nonce_bytes = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    rand::fill(&mut nonce_bytes);
+    let nonce = XNonce::from(nonce_bytes);
 
     let plaintext = serde_json::to_vec(bundle)?;
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
+        .encrypt(&nonce, plaintext.as_ref())
         .map_err(|_| CurbError::Config("Failed to encrypt sync bundle".into()))?;
 
     let mut out = Vec::with_capacity(24 + ciphertext.len());
@@ -483,10 +485,13 @@ pub fn decrypt_sync_bundle(group_key: &[u8; 32], blob: &[u8]) -> Result<SyncBund
     let (nonce_bytes, ciphertext) = blob.split_at(24);
     let enc_key = blake3::keyed_hash(group_key, b"curb-backup-aead-key-v1");
     let cipher = XChaCha20Poly1305::new(enc_key.as_bytes().into());
-    let nonce = XNonce::from_slice(nonce_bytes);
+    let nonce_arr: [u8; 24] = nonce_bytes
+        .try_into()
+        .map_err(|_| CurbError::Config("Invalid sync bundle nonce".into()))?;
+    let nonce = XNonce::from(nonce_arr);
 
     let plaintext = cipher
-        .decrypt(nonce, ciphertext)
+        .decrypt(&nonce, ciphertext)
         .map_err(|_| CurbError::Auth("Failed to decrypt sync bundle (wrong group key or tampered data)".into()))?;
     let bundle = serde_json::from_slice::<SyncBundle>(&plaintext)?;
     Ok(bundle)
@@ -496,7 +501,7 @@ pub fn decrypt_sync_bundle(group_key: &[u8; 32], blob: &[u8]) -> Result<SyncBund
 pub fn generate_invite_code() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     let chars: Vec<char> = bytes
         .iter()
         .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)

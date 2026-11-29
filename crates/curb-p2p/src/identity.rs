@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -25,7 +24,7 @@ struct StoredIdentity {
 impl PeerIdentity {
     /// Generates a fresh random keypair.
     pub fn generate() -> Self {
-        let secret = StaticSecret::random_from_rng(OsRng);
+        let secret = StaticSecret::random_from_rng(&mut rand::rng());
         let public = PublicKey::from(&secret);
         Self { secret, public }
     }

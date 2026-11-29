@@ -657,6 +657,7 @@ impl EngineState {
     }
 
     /// Computes the currently resolved IP set for a rule with a DNS whitelist.
+    #[cfg(any(windows, test))]
     pub fn allowed_ips_for_network(&self, net: &NetworkPolicy) -> Option<Vec<IpAddr>> {
         net.dns_whitelist
             .as_ref()
@@ -898,6 +899,7 @@ impl ServiceEngine {
 
     /// Records a domain contacted by an enabled hash-verified rule in memory and
     /// enqueues an asynchronous SQLite write when newly observed.
+    #[cfg(any(windows, test))]
     pub fn record_observed_domain(&self, rule_id: Uuid, domain: &str) {
         let newly_learned = {
             let mut guard = self.state.lock_or_recover();
