@@ -407,6 +407,26 @@ pub enum PlaytimeChipState {
     Overtime,
 }
 
+/// Awareness tier governing how Curb delays or enforces playtime cutoffs for a title.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AwarenessLevel {
+    /// Confidently distinguishes active matches from lobby/menus (`Match` protected; `Lobby`/`Menu` cut).
+    MatchAware,
+    /// Confidently distinguishes active multiplayer lobby/session from main menu (`Match`/`Lobby` protected; `Menu` cut).
+    LobbyAware,
+    /// No active presence detector — relies on process tracking and non-linear Overtime Debt.
+    #[default]
+    ProcessOnly,
+}
+
+impl AwarenessLevel {
+    /// Returns `true` when presence-based smart cutoff is available (`MatchAware` or `LobbyAware`).
+    pub fn is_presence_aware(self) -> bool {
+        !matches!(self, Self::ProcessOnly)
+    }
+}
+
 /// Live runtime playtime status returned in [`crate::ipc::ServiceSnapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlaytimeRuleStatus {
@@ -419,8 +439,12 @@ pub struct PlaytimeRuleStatus {
     pub remaining_today_secs: u64,
     pub used_today_secs: u64,
     pub overtime_debt_secs: u64,
-    /// `true` when Curb has a first-class per-title match detector for this Steam AppID.
+    /// `true` when Curb has an active presence detector (`MatchAware` or `LobbyAware`)
+    /// for this Steam AppID and a presence account is connected.
     pub first_class: bool,
+    /// Effective awareness tier (`MatchAware`, `LobbyAware`, or `ProcessOnly`).
+    #[serde(default)]
+    pub awareness: AwarenessLevel,
     #[serde(default)]
     pub detector_name: Option<String>,
     #[serde(default)]
@@ -1081,5 +1105,39 @@ mod tests {
             ledger.record_tick(rule_id, &limit, 7200, false, true, sunday),
             PlaytimeChipState::Playing
         );
+    }
+
+    #[test]
+    fn awareness_level_defaults_to_process_only_and_roundtrips_serde() {
+        assert_eq!(AwarenessLevel::default(), AwarenessLevel::ProcessOnly);
+        assert!(!AwarenessLevel::ProcessOnly.is_presence_aware());
+        assert!(AwarenessLevel::MatchAware.is_presence_aware());
+        assert!(AwarenessLevel::LobbyAware.is_presence_aware());
+
+        for (level, expected_json) in [
+            (AwarenessLevel::MatchAware, "\"match_aware\""),
+            (AwarenessLevel::LobbyAware, "\"lobby_aware\""),
+            (AwarenessLevel::ProcessOnly, "\"process_only\""),
+        ] {
+            let encoded = serde_json::to_string(&level).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: AwarenessLevel = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, level);
+        }
+
+        // Legacy PlaytimeRuleStatus JSON without `awareness` must default to ProcessOnly.
+        let legacy_json = serde_json::json!({
+            "rule_id": Uuid::new_v4(),
+            "chip_state": "playing",
+            "limits_active": true,
+            "is_exempt_today": false,
+            "daily_budget_secs": 3600,
+            "remaining_today_secs": 1800,
+            "used_today_secs": 1800,
+            "overtime_debt_secs": 0,
+            "first_class": false
+        });
+        let status: PlaytimeRuleStatus = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(status.awareness, AwarenessLevel::ProcessOnly);
     }
 }

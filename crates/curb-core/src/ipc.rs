@@ -562,6 +562,7 @@ mod tests {
             accounts: PresenceAccountsConfig {
                 steam_id64: Some(76561198012345678),
                 steam_display_name: Some("PlayerOne".into()),
+                steam_api_key: Some("steam-key-123".into()),
                 xbox_xuid: Some("2533274790000001".into()),
                 xbox_gamertag: Some("Chief".into()),
                 xbox_refresh_token: Some("refresh".into()),

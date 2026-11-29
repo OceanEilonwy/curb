@@ -13,7 +13,7 @@ use curb_core::ipc::{
     record_grouped_blocked_event, BlockedEvent, IpcRequest, IpcResponse, ServiceSnapshot,
     MAX_BLOCKED_HISTORY,
 };
-use curb_core::playtime::{PlaytimeChipState, PlaytimeRuleStatus, UsageLedger};
+use curb_core::playtime::{AwarenessLevel, PlaytimeChipState, PlaytimeRuleStatus, UsageLedger};
 use curb_core::presets::{DefaultPresetHost, EffectiveRule, PresetHost, PresetRegistry};
 #[cfg(test)]
 use curb_core::store::save_auth;
@@ -225,7 +225,15 @@ impl EngineState {
                 _ => None,
             };
             let fc_info = app_id.and_then(|id| registry.info(id));
-            let first_class = fc_info.is_some() && presence_connected;
+            let awareness = if presence_connected {
+                fc_info
+                    .as_ref()
+                    .map(|i| i.awareness)
+                    .unwrap_or(AwarenessLevel::ProcessOnly)
+            } else {
+                AwarenessLevel::ProcessOnly
+            };
+            let first_class = awareness.is_presence_aware();
             let detector_name = if first_class {
                 fc_info.map(|i| i.plugin_name.to_string())
             } else {
@@ -279,6 +287,7 @@ impl EngineState {
                         used_today_secs,
                         overtime_debt_secs,
                         first_class,
+                        awareness,
                         detector_name,
                         live_telemetry: prev_telemetry,
                     },
@@ -296,6 +305,7 @@ impl EngineState {
                         used_today_secs: 0,
                         overtime_debt_secs: 0,
                         first_class,
+                        awareness,
                         detector_name,
                         live_telemetry: prev_telemetry,
                     },
@@ -2301,6 +2311,10 @@ mod tests {
             let guard = engine.state.lock_or_recover();
             assert!(guard.evaluate_process(None, &halo_bin).is_some());
             assert!(!guard.playtime_statuses[&rule_id].first_class);
+            assert_eq!(
+                guard.playtime_statuses[&rule_id].awareness,
+                AwarenessLevel::ProcessOnly
+            );
         }
 
         // Connect Xbox Live -> Halo MCC is now recognized as match-aware (first_class).
@@ -2314,11 +2328,16 @@ mod tests {
                 xbox_xsts_expires_at: None,
                 steam_id64: None,
                 steam_display_name: None,
+                steam_api_key: None,
             },
         });
         {
             let guard = engine.state.lock_or_recover();
             assert!(guard.playtime_statuses[&rule_id].first_class);
+            assert_eq!(
+                guard.playtime_statuses[&rule_id].awareness,
+                AwarenessLevel::MatchAware
+            );
         }
 
         // Exhaust budget -> Overtime cuts Halo internet access while Steam stays online.

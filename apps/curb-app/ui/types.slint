@@ -22,8 +22,10 @@ export struct RuleItem {
     adv-open: bool,
     busy: bool,
     deleting: bool,
-    // Playtime & first-class match-aware fields
+    // Playtime & presence-awareness fields
     first-class: bool,
+    // 0 = ProcessOnly, 1 = MatchAware, 2 = LobbyAware
+    awareness-level: int,
     detector-name: string,
     playtime-enabled: bool,
     playtime-active: bool,

@@ -330,6 +330,7 @@ mod tests {
             accounts: PresenceAccountsConfig {
                 steam_id64: Some(76561198000000001),
                 steam_display_name: Some("AliceSteam".into()),
+                steam_api_key: None,
                 xbox_xuid: Some("2533274790000001".into()),
                 xbox_gamertag: Some("AliceXbox".into()),
                 xbox_refresh_token: Some("alice-refresh".into()),
@@ -344,6 +345,7 @@ mod tests {
             accounts: PresenceAccountsConfig {
                 steam_id64: Some(76561198000000002),
                 steam_display_name: Some("BobSteam".into()),
+                steam_api_key: None,
                 xbox_xuid: Some("2533274790000002".into()),
                 xbox_gamertag: Some("BobXbox".into()),
                 xbox_refresh_token: Some("bob-refresh".into()),

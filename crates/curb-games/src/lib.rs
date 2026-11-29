@@ -8,20 +8,23 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use curb_core::playtime::AwarenessLevel;
 pub use presence::{
     DiscordPresence, PresenceConfig, PresencePoller, PresenceSnapshot, SteamPresence,
     XboxLivePresence,
 };
 
-/// High-level multiplayer match state inferred strictly from official presence APIs
+/// High-level game state inferred strictly from official presence APIs
 /// (Steam API / Rich Presence, Discord Rich Presence, or Xbox Live Presence).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum MatchState {
+pub enum GameState {
     /// Player is confidently inside an active match.
-    InMatch,
-    /// Player is confidently in menus, lobby, matchmaking search, or post-game screen.
-    LobbyOrMenu,
+    Match,
+    /// Player is in a multiplayer lobby, party, or matchmaking room.
+    Lobby,
+    /// Player is confidently in main menus or idle outside of a match/lobby.
+    Menu,
     /// Presence APIs did not provide a confident signal; Curb falls back to Overtime Debt.
     Unknown,
 }
@@ -32,6 +35,7 @@ pub enum MatchState {
 pub enum PresenceSource {
     SteamRichPresence,
     SteamGameServer,
+    SteamLobby,
     DiscordRichPresence,
     XboxLivePresence,
     None,
@@ -40,39 +44,40 @@ pub enum PresenceSource {
 /// Output of a single [`MatchStateDetector::detect`] evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MatchDetection {
-    pub state: MatchState,
+    pub state: GameState,
     pub source: PresenceSource,
     /// Human-readable explanation shown in Advanced diagnostics.
     pub reason: String,
-    /// Recommended debounce duration (seconds) before treating `LobbyOrMenu` as match-ended.
+    /// Recommended debounce duration (seconds) before treating a non-protected state as ended.
     pub end_debounce_secs: u64,
 }
 
-/// Static metadata describing a match-aware game plugin.
+/// Static metadata describing a presence-backed game detector plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FirstClassGameInfo {
+pub struct GameDetectorInfo {
     pub app_id: u32,
     pub title: &'static str,
     pub plugin_name: &'static str,
+    pub awareness: AwarenessLevel,
     pub signal_summary: &'static str,
     pub default_max_overtime_minutes: u32,
     pub exe_hints: &'static [&'static str],
 }
 
-/// Plugin trait implemented by each match-aware title that exposes confident
-/// match state via Steam API, Discord Rich Presence, or Xbox Live Presence.
+/// Plugin trait implemented by each presence-aware title that exposes confident
+/// match or lobby state via Steam API, Discord Rich Presence, or Xbox Live Presence.
 pub trait MatchStateDetector: Send + Sync {
-    fn info(&self) -> FirstClassGameInfo;
+    fn info(&self) -> GameDetectorInfo;
 
-    /// Evaluate current match state from Steam / Discord / Xbox Live presence.
-    /// Must return [`MatchState::Unknown`] whenever presence is missing or ambiguous.
+    /// Evaluate current game state from Steam / Discord / Xbox Live presence.
+    /// Must return [`GameState::Unknown`] whenever presence is missing or ambiguous.
     fn detect(&mut self, presence: &PresenceSnapshot) -> MatchDetection;
 
     /// Reset internal state when the game process exits.
     fn reset(&mut self);
 }
 
-/// Registry of compiled-in match-aware titles (only titles with verified Steam / Discord / Xbox Live presence).
+/// Registry of compiled-in presence-aware titles (only titles with verified Steam / Discord / Xbox Live presence).
 pub struct DetectorRegistry {
     detectors: HashMap<u32, Box<dyn MatchStateDetector>>,
 }
@@ -95,11 +100,22 @@ impl DetectorRegistry {
         self.detectors.insert(app_id, detector);
     }
 
+    /// Returns `true` when a presence-backed detector (`MatchAware` or `LobbyAware`) is registered.
     pub fn is_first_class(&self, app_id: u32) -> bool {
-        self.detectors.contains_key(&app_id)
+        self.detectors
+            .get(&app_id)
+            .is_some_and(|d| d.info().awareness.is_presence_aware())
     }
 
-    pub fn info(&self, app_id: u32) -> Option<FirstClassGameInfo> {
+    /// Returns the static awareness tier for `app_id`, defaulting to [`AwarenessLevel::ProcessOnly`].
+    pub fn awareness(&self, app_id: u32) -> AwarenessLevel {
+        self.detectors
+            .get(&app_id)
+            .map(|d| d.info().awareness)
+            .unwrap_or(AwarenessLevel::ProcessOnly)
+    }
+
+    pub fn info(&self, app_id: u32) -> Option<GameDetectorInfo> {
         self.detectors.get(&app_id).map(|d| d.info())
     }
 
@@ -107,13 +123,13 @@ impl DetectorRegistry {
         self.detectors.get_mut(&app_id)
     }
 
-    pub fn all_info(&self) -> Vec<FirstClassGameInfo> {
+    pub fn all_info(&self) -> Vec<GameDetectorInfo> {
         let mut out: Vec<_> = self.detectors.values().map(|d| d.info()).collect();
         out.sort_by_key(|i| i.app_id);
         out
     }
 
-    /// Resolves a CLI game name alias (e.g. `"halo"`, `"mcc"`) or numeric Steam AppID.
+    /// Resolves a CLI game name alias (e.g. `"halo"`, `"mcc"`, `"astro"`) or numeric Steam AppID.
     pub fn resolve_app_id(&self, query: &str) -> Option<(u32, String)> {
         let q = query.trim();
         if let Ok(id) = q.parse::<u32>() {
@@ -131,6 +147,12 @@ impl DetectorRegistry {
                 "Halo: The Master Chief Collection".into(),
             ));
         }
+        if lower == "astro" || lower == "astro party" || lower.contains("astro party") {
+            return Some((
+                titles::astro_party::APP_ID_ASTRO_PARTY_EX,
+                "Astro Party EX".into(),
+            ));
+        }
 
         for info in self.all_info() {
             if info.title.to_ascii_lowercase().contains(&lower) {
@@ -138,5 +160,82 @@ impl DetectorRegistry {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_state_serde_roundtrip() {
+        for (state, expected) in [
+            (GameState::Match, "\"match\""),
+            (GameState::Lobby, "\"lobby\""),
+            (GameState::Menu, "\"menu\""),
+            (GameState::Unknown, "\"unknown\""),
+        ] {
+            let json = serde_json::to_string(&state).unwrap();
+            assert_eq!(json, expected);
+            let parsed: GameState = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, state);
+        }
+    }
+
+    #[test]
+    fn registry_registers_match_aware_and_lobby_aware_detectors_and_resolves_aliases() {
+        let reg = DetectorRegistry::default();
+
+        let halo = reg
+            .info(titles::halo_mcc::APP_ID_HALO_MCC)
+            .expect("Halo MCC detector registered");
+        assert_eq!(halo.awareness, AwarenessLevel::MatchAware);
+        assert!(reg.is_first_class(titles::halo_mcc::APP_ID_HALO_MCC));
+        assert_eq!(
+            reg.awareness(titles::halo_mcc::APP_ID_HALO_MCC),
+            AwarenessLevel::MatchAware
+        );
+
+        let astro = reg
+            .info(titles::astro_party::APP_ID_ASTRO_PARTY_EX)
+            .expect("Astro Party EX detector registered");
+        assert_eq!(astro.awareness, AwarenessLevel::LobbyAware);
+        assert!(reg.is_first_class(titles::astro_party::APP_ID_ASTRO_PARTY_EX));
+        assert_eq!(
+            reg.awareness(titles::astro_party::APP_ID_ASTRO_PARTY_EX),
+            AwarenessLevel::LobbyAware
+        );
+
+        assert!(!reg.is_first_class(999_999));
+        assert_eq!(reg.awareness(999_999), AwarenessLevel::ProcessOnly);
+
+        assert_eq!(
+            reg.resolve_app_id("astro"),
+            Some((
+                titles::astro_party::APP_ID_ASTRO_PARTY_EX,
+                "Astro Party EX".into()
+            ))
+        );
+        assert_eq!(
+            reg.resolve_app_id("Astro Party"),
+            Some((
+                titles::astro_party::APP_ID_ASTRO_PARTY_EX,
+                "Astro Party EX".into()
+            ))
+        );
+        assert_eq!(
+            reg.resolve_app_id("4178190"),
+            Some((
+                titles::astro_party::APP_ID_ASTRO_PARTY_EX,
+                "Astro Party EX".into()
+            ))
+        );
+        assert_eq!(
+            reg.resolve_app_id("halo"),
+            Some((
+                titles::halo_mcc::APP_ID_HALO_MCC,
+                "Halo: The Master Chief Collection".into()
+            ))
+        );
     }
 }

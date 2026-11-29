@@ -351,12 +351,23 @@ fn main() {
                         }
                         _ => None,
                     };
-                    let fc = app_id.is_some_and(|id| registry.is_first_class(id))
-                        && cfg.presence_accounts.has_any_connected();
+                    let awareness = if cfg.presence_accounts.has_any_connected() {
+                        app_id
+                            .and_then(|id| registry.info(id))
+                            .map(|info| info.awareness)
+                            .unwrap_or(curb_core::playtime::AwarenessLevel::ProcessOnly)
+                    } else {
+                        curb_core::playtime::AwarenessLevel::ProcessOnly
+                    };
+                    let awareness_label = match awareness {
+                        curb_core::playtime::AwarenessLevel::MatchAware => "Match-aware",
+                        curb_core::playtime::AwarenessLevel::LobbyAware => "Lobby-aware",
+                        curb_core::playtime::AwarenessLevel::ProcessOnly => "Overtime debt",
+                    };
                     println!(
                         " - {} [{}] : {}/{} min left today{}",
                         rule.name,
-                        if fc { "Match-aware" } else { "Overtime debt" },
+                        awareness_label,
                         rem / 60,
                         daily / 60,
                         if exempt { " (Exempt today)" } else { "" }

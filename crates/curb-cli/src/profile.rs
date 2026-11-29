@@ -36,7 +36,7 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
     let registry = DetectorRegistry::default();
     let Some((app_id, resolved_name)) = registry.resolve_app_id(&args.game) else {
         eprintln!(
-            "Could not resolve game '{}'. Pass a Steam AppID (e.g. 976730) or alias ('halo').",
+            "Could not resolve game '{}'. Pass a Steam AppID (e.g. 976730, 4178190) or alias ('halo', 'astro').",
             args.game
         );
         std::process::exit(1);
@@ -219,16 +219,24 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
                         snap.pids
                     );
                     println!(
-                        "    Steam     : {:?}",
+                        "    Steam RP     : {:?}",
                         snap.steam.as_ref().and_then(|s| s.rich_presence.as_deref())
                     );
                     println!(
-                        "    Discord   : {:?} / {:?}",
+                        "    Steam Lobby  : {:?}",
+                        snap.steam.as_ref().and_then(|s| s.lobby_steam_id.as_deref())
+                    );
+                    println!(
+                        "    Steam Server : {:?}",
+                        snap.steam.as_ref().and_then(|s| s.game_server_ip.as_deref())
+                    );
+                    println!(
+                        "    Discord      : {:?} / {:?}",
                         snap.discord.as_ref().and_then(|d| d.details.as_deref()),
                         snap.discord.as_ref().and_then(|d| d.state.as_deref())
                     );
                     println!(
-                        "    Xbox Live : {:?}",
+                        "    Xbox Live    : {:?}",
                         snap.xbox_live
                             .as_ref()
                             .and_then(|x| x.rich_presence.as_deref())
@@ -282,6 +290,10 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
     println!("------------------------------------------------------------");
     println!(" Lobby Steam RP      : {:?}", report.lobby.steam_rich_presence);
     println!(" Playing Steam RP    : {:?}", report.playing.steam_rich_presence);
+    println!(" Lobby Steam Lobby   : {:?}", report.lobby.steam_lobby_ids);
+    println!(" Playing Steam Lobby : {:?}", report.playing.steam_lobby_ids);
+    println!(" Lobby Steam Server  : {:?}", report.lobby.steam_game_servers);
+    println!(" Playing Steam Server: {:?}", report.playing.steam_game_servers);
     println!(" Lobby Discord       : {:?}", report.lobby.discord_status);
     println!(" Playing Discord     : {:?}", report.playing.discord_status);
     println!(" Lobby Xbox Live     : {:?}", report.lobby.xbox_rich_presence);
