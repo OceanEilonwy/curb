@@ -191,7 +191,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<AppIcon> {
     let pixel_count = (width as usize).checked_mul(height as usize)?;
     let byte_len = pixel_count.checked_mul(4)?;
 
-    let hdc = GetDC(HWND::default());
+    let hdc = GetDC(None);
     if hdc.is_invalid() || hdc.0.is_null() {
         cleanup(&info);
         return None;
@@ -200,7 +200,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<AppIcon> {
     let mut bgra = vec![0u8; byte_len];
     let ok_color = read_bitmap_bgra(hdc, info.hbmColor, width, height, &mut bgra);
     if !ok_color {
-        let _ = ReleaseDC(HWND::default(), hdc);
+        let _ = ReleaseDC(None, hdc);
         cleanup(&info);
         return None;
     }
@@ -221,7 +221,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<AppIcon> {
         }
     }
 
-    let _ = ReleaseDC(HWND::default(), hdc);
+    let _ = ReleaseDC(None, hdc);
     cleanup(&info);
 
     // Convert BGRA -> RGBA

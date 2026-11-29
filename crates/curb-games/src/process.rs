@@ -188,7 +188,7 @@ pub fn pid_owner_user(pid: u32) -> Option<OsUserKey> {
             return None;
         }
         let sid_str = sid_pwstr.to_string().ok();
-        let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
+        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
         sid_str.map(|s| OsUserKey::windows_sid(&s))
     }
 }

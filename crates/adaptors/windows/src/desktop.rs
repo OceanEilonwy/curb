@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use curb_core::adaptors::{AppIcon, AppIconRequest, DesktopIntegration};
 use curb_core::install_check::{AccountPrivilege, HostEnvironment, InstallScope};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, WAIT_TIMEOUT};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_TIMEOUT};
 use windows::Win32::Networking::WinInet::{
     InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
 };
@@ -43,7 +43,7 @@ pub fn cleanup_user_desktop_config(remove_user_data: bool) -> Vec<String> {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(run_subkey.as_ptr()),
-            0,
+            Some(0),
             KEY_SET_VALUE,
             &mut hkey,
         )
@@ -68,7 +68,7 @@ pub fn cleanup_user_desktop_config(remove_user_data: bool) -> Vec<String> {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(inet_subkey.as_ptr()),
-            0,
+            Some(0),
             KEY_QUERY_VALUE | KEY_SET_VALUE,
             &mut hkey,
         )
@@ -99,7 +99,7 @@ pub fn cleanup_user_desktop_config(remove_user_data: bool) -> Vec<String> {
                 let _ = RegSetValueExW(
                     hkey,
                     PCWSTR(proxy_enable_name.as_ptr()),
-                    0,
+                    Some(0),
                     REG_DWORD,
                     Some(&disable_val.to_le_bytes()),
                 );
@@ -168,7 +168,7 @@ impl DesktopIntegration for WindowsDesktopIntegration {
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey.as_ptr()),
-                0,
+                Some(0),
                 KEY_SET_VALUE,
                 &mut hkey,
             )
@@ -181,7 +181,7 @@ impl DesktopIntegration for WindowsDesktopIntegration {
                 let _ = RegSetValueExW(
                     hkey,
                     PCWSTR(value_name.as_ptr()),
-                    0,
+                    Some(0),
                     REG_SZ,
                     Some(bytes),
                 );
@@ -201,7 +201,7 @@ impl DesktopIntegration for WindowsDesktopIntegration {
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey.as_ptr()),
-                0,
+                Some(0),
                 KEY_QUERY_VALUE | KEY_SET_VALUE,
                 &mut hkey,
             )
@@ -213,7 +213,7 @@ impl DesktopIntegration for WindowsDesktopIntegration {
                 let _ = RegSetValueExW(
                     hkey,
                     PCWSTR(enable_name.as_ptr()),
-                    0,
+                    Some(0),
                     REG_DWORD,
                     Some(&enable_val.to_le_bytes()),
                 );
@@ -228,7 +228,7 @@ impl DesktopIntegration for WindowsDesktopIntegration {
                     let _ = RegSetValueExW(
                         hkey,
                         PCWSTR(server_name.as_ptr()),
-                        0,
+                        Some(0),
                         REG_SZ,
                         Some(bytes),
                     );
@@ -243,7 +243,7 @@ impl DesktopIntegration for WindowsDesktopIntegration {
                     let _ = RegSetValueExW(
                         hkey,
                         PCWSTR(override_name.as_ptr()),
-                        0,
+                        Some(0),
                         REG_SZ,
                         Some(obytes),
                     );
@@ -489,7 +489,7 @@ fn has_run_registry_entry(root: HKEY) -> bool {
         if RegOpenKeyExW(
             root,
             PCWSTR(subkey.as_ptr()),
-            0,
+            Some(0),
             KEY_QUERY_VALUE,
             &mut hkey,
         )

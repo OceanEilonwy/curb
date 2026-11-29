@@ -47,7 +47,7 @@ impl PresetHost for WindowsPresetHost {
 
         unsafe {
             let mut hkey = HKEY::default();
-            if RegOpenKeyExW(hive, PCWSTR(subkey_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            if RegOpenKeyExW(hive, PCWSTR(subkey_w.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
                 return None;
             }
 
