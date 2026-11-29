@@ -517,7 +517,7 @@ impl PresetsConfig {
 }
 
 /// Connected gaming accounts used by Curb for confident match-aware and lobby-aware presence
-/// (Steam API / Rich Presence and Xbox Live Presence).
+/// (Steam API / Rich Presence, Discord Rich Presence via Lanyard, and Xbox Live Presence).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PresenceAccountsConfig {
     /// Connected Steam account (`SteamID64`, from 1-click Steam OpenID sign-in).
@@ -542,6 +542,15 @@ pub struct PresenceAccountsConfig {
     /// ISO-8601 expiry timestamp (`NotAfter`) for `xbox_xsts_token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xbox_xsts_expires_at: Option<String>,
+    /// Connected Discord user ID (snowflake) queried via Lanyard (`https://api.lanyard.rest/v1/users/<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_user_id: Option<String>,
+    /// Optional cached Discord username / global display name from Lanyard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_username: Option<String>,
+    /// Optional custom Lanyard base URL (defaults to `https://api.lanyard.rest` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_lanyard_base_url: Option<String>,
 }
 
 impl PresenceAccountsConfig {
@@ -565,9 +574,16 @@ impl PresenceAccountsConfig {
         self.steam_id64.is_some()
     }
 
-    /// Returns `true` when at least one presence account (Xbox Live or Steam) is connected.
+    /// Returns `true` when a Discord account (Lanyard user ID) is connected.
+    pub fn is_discord_connected(&self) -> bool {
+        self.discord_user_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Returns `true` when at least one presence account (Xbox Live, Steam, or Discord) is connected.
     pub fn has_any_connected(&self) -> bool {
-        self.is_xbox_connected() || self.is_steam_connected()
+        self.is_xbox_connected() || self.is_steam_connected() || self.is_discord_connected()
     }
 }
 
@@ -843,7 +859,7 @@ mod tests {
         let empty_json = serde_json::to_string(&PresenceAccountsConfig::default()).unwrap();
         assert_eq!(empty_json, "{}");
 
-        // Populated PresenceAccountsConfig round-trips losslessly (including steam_api_key).
+        // Populated PresenceAccountsConfig round-trips losslessly (including steam_api_key & discord).
         let populated = PresenceAccountsConfig {
             steam_id64: Some(76561198012345678),
             steam_display_name: Some("Spartan117".into()),
@@ -853,16 +869,31 @@ mod tests {
             xbox_refresh_token: Some("refresh-tok".into()),
             xbox_xsts_token: Some("XBL3.0 x=uhs;tok".into()),
             xbox_xsts_expires_at: Some("2026-12-01T00:00:00Z".into()),
+            discord_user_id: Some("123456789012345678".into()),
+            discord_username: Some("spartan117".into()),
+            discord_lanyard_base_url: Some("https://lanyard.example.com".into()),
         };
         let encoded = serde_json::to_string(&populated).unwrap();
         assert!(encoded.contains("steam_api_key"));
+        assert!(encoded.contains("discord_user_id"));
         let decoded: PresenceAccountsConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, populated);
+        assert!(decoded.is_discord_connected());
+        assert!(decoded.has_any_connected());
 
-        // Legacy PresenceAccountsConfig JSON without `steam_api_key` defaults it to None.
+        // Discord-only PresenceAccountsConfig satisfies has_any_connected().
+        let discord_only = PresenceAccountsConfig {
+            discord_user_id: Some("987654321098765432".into()),
+            ..Default::default()
+        };
+        assert!(discord_only.is_discord_connected());
+        assert!(discord_only.has_any_connected());
+
+        // Legacy PresenceAccountsConfig JSON without `steam_api_key` or `discord_*` defaults to None.
         let legacy_presence = r#"{"steam_id64":76561198012345678,"steam_display_name":"Spartan117"}"#;
         let decoded_legacy: PresenceAccountsConfig = serde_json::from_str(legacy_presence).unwrap();
         assert_eq!(decoded_legacy.steam_id64, Some(76561198012345678));
         assert_eq!(decoded_legacy.steam_api_key, None);
+        assert_eq!(decoded_legacy.discord_user_id, None);
     }
 }

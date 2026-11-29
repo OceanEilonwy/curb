@@ -113,19 +113,32 @@ impl MatchStateDetector for HaloMccDetector {
             }
         }
 
-        // 2. Discord Rich Presence (details + state).
+        // 2. Discord Rich Presence / Discord SDK (details + state + assets + match secret).
         if let Some(discord) = &presence.discord {
             let combined = match (&discord.details, &discord.state) {
                 (Some(d), Some(s)) => format!("{d} — {s}"),
                 (Some(d), None) => d.clone(),
                 (None, Some(s)) => s.clone(),
-                (None, None) => String::new(),
+                (None, None) => match (&discord.assets_large_text, &discord.assets_small_text) {
+                    (Some(l), Some(s)) => format!("{l} — {s}"),
+                    (Some(l), None) => l.clone(),
+                    (None, Some(s)) => s.clone(),
+                    (None, None) => String::new(),
+                },
             };
             if let Some(state) = Self::classify_text(&combined) {
                 return MatchDetection {
                     state,
                     source: PresenceSource::DiscordRichPresence,
                     reason: format!("Discord: \"{combined}\""),
+                    end_debounce_secs: 10,
+                };
+            }
+            if discord.has_match_secret {
+                return MatchDetection {
+                    state: GameState::Match,
+                    source: PresenceSource::DiscordRichPresence,
+                    reason: "Discord SDK active match".into(),
                     end_debounce_secs: 10,
                 };
             }

@@ -592,6 +592,7 @@ mod tests {
                 xbox_refresh_token: Some("refresh".into()),
                 xbox_xsts_token: Some("XBL3.0 x=uhs;tok".into()),
                 xbox_xsts_expires_at: Some("2026-12-01T00:00:00Z".into()),
+                ..Default::default()
             },
         };
         let json = serde_json::to_string(&req).unwrap();

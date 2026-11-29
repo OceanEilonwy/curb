@@ -56,19 +56,25 @@ export component SettingsView inherits CurbScrollView {
     in property <[HealthCheckItem]> health-items: [];
     in-out property <bool> health-expanded: false;
 
-    // Connected Gaming Accounts (Xbox Live & Steam)
+    // Connected Gaming Accounts (Xbox Live, Steam, Discord via Lanyard)
     in property <bool> xbox-connected: false;
     in property <string> xbox-label: "Not connected";
     in property <bool> xbox-busy: false;
     in property <bool> steam-connected: false;
     in property <string> steam-label: "Auto-detected";
     in property <bool> steam-busy: false;
+    in property <bool> discord-connected: false;
+    in property <string> discord-label: "Not connected";
+    in property <bool> discord-busy: false;
+    in-out property <string> discord-user-id-input: "";
 
     callback refresh-install-health();
     callback connect-xbox-live();
     callback disconnect-xbox-live();
     callback connect-steam();
     callback disconnect-steam();
+    callback connect-discord(string);
+    callback disconnect-discord();
     callback require-unlock();
     callback upgrade-to-full();
     callback uninstall-service();
@@ -371,6 +377,113 @@ export component SettingsView inherits CurbScrollView {
                     steam-dis-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.disconnect-steam(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            // Discord (Lanyard) row
+            VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Discord (Lanyard)";
+                            color: Theme.text;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.discord-label;
+                            color: root.discord-connected ? Theme.green-text : Theme.text-sec;
+                            font-size: 11.5px;
+                        }
+                    }
+
+                    if root.discord-connected: Rectangle {
+                        horizontal-stretch: 0;
+                        height: 28px;
+                        border-radius: 8px;
+                        background: discord-dis-ta.has-hover ? Theme.sub : transparent;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: "Disconnect";
+                                color: Theme.text-sec;
+                                font-size: 11.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        discord-dis-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.disconnect-discord(); }
+                        }
+                    }
+                }
+
+                if !root.discord-connected: HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    CurbInput {
+                        horizontal-stretch: 1;
+                        text <=> root.discord-user-id-input;
+                        placeholder: "Discord User ID (join discord.gg/lanyard)";
+                        enabled: !root.discord-busy;
+                        accepted => {
+                            if !root.discord-busy {
+                                root.connect-discord(root.discord-user-id-input);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: discord-con-ta.has-hover && !root.discord-busy ? Theme.accent-hover : Theme.accent;
+                        opacity: root.discord-busy ? 0.65 : 1.0;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 5px;
+                            cross-axis-alignment: center;
+                            if root.discord-busy: LoadingDots {
+                                color: #ffffff;
+                                dot-size: 3.5px;
+                            }
+                            Text {
+                                text: root.discord-busy ? "Connecting…" : "Connect Discord";
+                                color: #ffffff;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        discord-con-ta := TouchArea {
+                            enabled: !root.discord-busy;
+                            mouse-cursor: root.discord-busy ? default : pointer;
+                            clicked => { root.connect-discord(root.discord-user-id-input); }
+                        }
                     }
                 }
             }

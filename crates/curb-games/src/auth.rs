@@ -42,6 +42,13 @@ pub struct SteamConnectResult {
     pub display_name: Option<String>,
 }
 
+/// Result of connecting a Discord account via Lanyard (`https://api.lanyard.rest/v1/users/<id>`).
+#[derive(Debug, Clone)]
+pub struct DiscordConnectResult {
+    pub user_id: String,
+    pub display_name: Option<String>,
+}
+
 /// Runs a 1-click Xbox Live OAuth2 PKCE flow in the user's default browser.
 ///
 /// Opens Microsoft sign-in, receives the callback on `http://localhost:<port>/callback`,
@@ -367,6 +374,61 @@ pub async fn connect_steam() -> Result<SteamConnectResult, String> {
     Ok(SteamConnectResult {
         steam_id64,
         display_name,
+    })
+}
+
+/// Validates a Discord user ID against Lanyard (`https://api.lanyard.rest/v1/users/<id>`)
+/// and fetches the user's Discord display name.
+pub async fn connect_discord_lanyard(
+    raw_user_id: &str,
+    base_url: Option<&str>,
+) -> Result<DiscordConnectResult, String> {
+    let user_id = raw_user_id.trim();
+    if user_id.is_empty()
+        || user_id.len() < 15
+        || user_id.len() > 22
+        || !user_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(
+            "Enter a valid numeric Discord User ID (17–20 digits, found via Discord Developer Mode)."
+                .into(),
+        );
+    }
+
+    let base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://api.lanyard.rest")
+        .trim_end_matches('/');
+    let url = format!("{base}/v1/users/{user_id}");
+
+    let client = http_client();
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Lanyard ({base}): {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Lanyard response: {e}"))?;
+
+    if status == reqwest::StatusCode::NOT_FOUND || body.contains("user_not_monitored") {
+        return Err(
+            "Discord user is not monitored by Lanyard yet. Join discord.gg/lanyard with your Discord account and try again."
+                .into(),
+        );
+    }
+    if !status.is_success() {
+        return Err(format!("Lanyard returned HTTP {status}"));
+    }
+
+    let user = crate::presence::parse_discord_lanyard_user_json(&body)?;
+    Ok(DiscordConnectResult {
+        user_id: user.id.clone(),
+        display_name: user.display_name(),
     })
 }
 

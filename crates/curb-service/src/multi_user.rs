@@ -340,6 +340,7 @@ mod tests {
                 xbox_refresh_token: Some("alice-refresh".into()),
                 xbox_xsts_token: None,
                 xbox_xsts_expires_at: None,
+                ..Default::default()
             },
         });
 
@@ -355,6 +356,7 @@ mod tests {
                 xbox_refresh_token: Some("bob-refresh".into()),
                 xbox_xsts_token: None,
                 xbox_xsts_expires_at: None,
+                ..Default::default()
             },
         });
 

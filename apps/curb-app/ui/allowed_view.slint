@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { RuleItem } from "types.slint";
-import { CheckIcon, ChevronIcon, LoadingDots, WarnIcon } from "icons.slint";
+import { CheckIcon, ChevronIcon, HashIcon, LoadingDots, WarnIcon } from "icons.slint";
 import { AppIconBadge, CurbScrollView, CurbSwitch, DomainChip, ReadOnlyStatusPill, SubprocessSelector } from "components.slint";
 
 export component AllowedView inherits CurbScrollView {
@@ -579,28 +579,34 @@ export component AllowedView inherits CurbScrollView {
                                     Rectangle {
                                         height: 18px;
                                         border-radius: 9px;
-                                        background: !rule.playtime-active || rule.playtime-chip-state == 0
-                                            ? Theme.green-soft
-                                            : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
-                                                ? Theme.amber-soft
-                                                : Theme.red-soft;
+                                        background: !rule.playtime-active
+                                            ? Theme.pill
+                                            : rule.playtime-chip-state == 0
+                                                ? (rule.playtime-running ? Theme.green-soft : Theme.pill)
+                                                : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
+                                                    ? Theme.amber-soft
+                                                    : Theme.red-soft;
                                         HorizontalLayout {
                                             padding-left: 7px;
                                             padding-right: 7px;
                                             cross-axis-alignment: center;
                                             Text {
-                                                text: !rule.playtime-active || rule.playtime-chip-state == 0
-                                                    ? "Playing"
-                                                    : rule.playtime-chip-state == 1
-                                                        ? (rule.awareness-level == 2 ? "In Lobby" : "Finishing Match")
-                                                        : rule.playtime-chip-state == 3
-                                                            ? "Overtime"
-                                                            : "Out of Time";
-                                                color: !rule.playtime-active || rule.playtime-chip-state == 0
-                                                    ? Theme.green-text
-                                                    : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
-                                                        ? Theme.amber-text
-                                                        : Theme.red-text;
+                                                text: !rule.playtime-active
+                                                    ? "Limit Off"
+                                                    : rule.playtime-chip-state == 0
+                                                        ? (rule.playtime-running ? "Playing" : "Ready")
+                                                        : rule.playtime-chip-state == 1
+                                                            ? (rule.awareness-level == 2 ? "In Lobby" : "Finishing Match")
+                                                            : rule.playtime-chip-state == 3
+                                                                ? "Overtime"
+                                                                : "Out of Time";
+                                                color: !rule.playtime-active
+                                                    ? Theme.text-sec
+                                                    : rule.playtime-chip-state == 0
+                                                        ? (rule.playtime-running ? Theme.green-text : Theme.text-sec)
+                                                        : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
+                                                            ? Theme.amber-text
+                                                            : Theme.red-text;
                                                 font-size: 11px;
                                                 font-weight: 600;
                                                 vertical-alignment: center;
@@ -608,11 +614,11 @@ export component AllowedView inherits CurbScrollView {
                                         }
                                     }
 
-                                    Text {
+                                    if rule.playtime-active: Text {
                                         text: rule.playtime-sub-meta;
-                                        color: rule.playtime-active && rule.playtime-chip-state == 2
+                                        color: rule.playtime-chip-state == 2
                                             ? Theme.red-text
-                                            : rule.playtime-active && (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
+                                            : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
                                                 ? Theme.amber-text
                                                 : Theme.text-sec;
                                         font-size: 11px;
@@ -658,6 +664,10 @@ export component AllowedView inherits CurbScrollView {
 
                                             if rule.needs-reapproval: WarnIcon {
                                                 color: Theme.amber-text;
+                                                size: 10px;
+                                            }
+                                            if !rule.needs-reapproval: HashIcon {
+                                                color: Theme.text-sec;
                                                 size: 10px;
                                             }
                                             Text {

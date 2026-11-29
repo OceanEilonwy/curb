@@ -120,6 +120,9 @@ export component MainWindow inherits Window {
     in property <bool> steam-connected: false;
     in property <string> steam-label: "Not connected";
     in property <bool> steam-busy: false;
+    in property <bool> discord-connected: false;
+    in property <string> discord-label: "Not connected";
+    in property <bool> discord-busy: false;
 
     // Blocked tab properties
     in property <[BlockedEventItem]> blocked-events: [];
@@ -299,6 +302,8 @@ export component MainWindow inherits Window {
     callback disconnect-xbox-live();
     callback connect-steam();
     callback disconnect-steam();
+    callback connect-discord(string);
+    callback disconnect-discord();
 
     // Picker callbacks
     callback picker-cancel();
@@ -1054,12 +1059,17 @@ export component MainWindow inherits Window {
                     steam-connected: root.steam-connected;
                     steam-label: root.steam-label;
                     steam-busy: root.steam-busy;
+                    discord-connected: root.discord-connected;
+                    discord-label: root.discord-label;
+                    discord-busy: root.discord-busy;
 
                     refresh-install-health => { root.refresh-install-health(); }
                     connect-xbox-live => { root.connect-xbox-live(); }
                     disconnect-xbox-live => { root.disconnect-xbox-live(); }
                     connect-steam => { root.connect-steam(); }
                     disconnect-steam => { root.disconnect-steam(); }
+                    connect-discord(id) => { root.connect-discord(id); }
+                    disconnect-discord => { root.disconnect-discord(); }
                     require-unlock => { root.open-unlock(); }
                     upgrade-to-full => { root.upgrade-to-full(); }
                     uninstall-service => { root.uninstall-service(); }

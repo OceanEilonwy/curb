@@ -458,6 +458,12 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
     win.on_disconnect_steam(move || {
         with_controller(gen_id, |c| c.handle_disconnect_steam())
     });
+    win.on_connect_discord(move |user_id| {
+        with_controller(gen_id, |c| c.handle_connect_discord(user_id.to_string()))
+    });
+    win.on_disconnect_discord(move || {
+        with_controller(gen_id, |c| c.handle_disconnect_discord())
+    });
     win.on_toggle_rule_playtime(move |id| {
         with_controller(gen_id, |c| {
             c.mutate_rule(&id, |r| {
@@ -930,6 +936,19 @@ impl AppController {
         win.set_steam_connected(steam_connected);
         win.set_steam_label(steam_label.into());
 
+        let discord_connected = pa.is_discord_connected();
+        let discord_label = if discord_connected {
+            match (&pa.discord_username, &pa.discord_user_id) {
+                (Some(name), _) if !name.trim().is_empty() => format!("Connected as {name}"),
+                (_, Some(id)) => format!("Connected ({id})"),
+                _ => "Connected".to_string(),
+            }
+        } else {
+            "Not connected".to_string()
+        };
+        win.set_discord_connected(discord_connected);
+        win.set_discord_label(discord_label.into());
+
         // Track newly flagged hash-verified rules per device (local vs remote peer)
         // so switching devices does not re-trigger toasts.
         let reapproval_set: HashSet<Uuid> =
@@ -1200,6 +1219,7 @@ impl AppController {
                     detector_name: detector_name.into(),
                     playtime_enabled,
                     playtime_active,
+                    playtime_running: status.is_some_and(|s| s.is_running),
                     playtime_chip_state: chip_state,
                     playtime_sub_meta: sub_meta.into(),
                     playtime_remaining_pct: remaining_pct,
@@ -3479,6 +3499,85 @@ impl AppController {
                         c.snapshot = Some(snap);
                         c.sync_all();
                         c.show_toast("Disconnected Steam");
+                    }
+                    Err(e) => c.show_toast(&e),
+                });
+            });
+        });
+    }
+
+    fn handle_connect_discord(&mut self, user_id: String) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let mut accounts = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.presence_accounts.clone())
+            .unwrap_or_default();
+        let base_url = accounts.discord_lanyard_base_url.clone();
+        if let Some(win) = self.window() {
+            win.set_discord_busy(true);
+        }
+        let backend = self.backend.clone();
+        let gen_id = self.gen_id;
+        self.backend.spawn(async move {
+            let auth_res =
+                curb_games::auth::connect_discord_lanyard(&user_id, base_url.as_deref()).await;
+            let save_res = match auth_res {
+                Ok(discord) => {
+                    let label = discord
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| discord.user_id.clone());
+                    accounts.discord_user_id = Some(discord.user_id);
+                    accounts.discord_username = discord.display_name;
+                    backend
+                        .set_presence_accounts(tok, accounts)
+                        .await
+                        .map(|snap| (snap, label))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    if let Some(win) = c.window() {
+                        win.set_discord_busy(false);
+                    }
+                    match save_res {
+                        Ok((snap, label)) => {
+                            c.snapshot = Some(snap);
+                            c.sync_all();
+                            c.show_toast(&format!("Connected Discord as {label}"));
+                        }
+                        Err(e) => c.show_toast(&e),
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_disconnect_discord(&mut self) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let mut accounts = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.presence_accounts.clone())
+            .unwrap_or_default();
+        accounts.discord_user_id = None;
+        accounts.discord_username = None;
+        let backend = self.backend.clone();
+        let gen_id = self.gen_id;
+        self.backend.spawn(async move {
+            let res = backend.set_presence_accounts(tok, accounts).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| match res {
+                    Ok(snap) => {
+                        c.snapshot = Some(snap);
+                        c.sync_all();
+                        c.show_toast("Disconnected Discord");
                     }
                     Err(e) => c.show_toast(&e),
                 });

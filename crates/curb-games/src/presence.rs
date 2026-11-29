@@ -21,7 +21,7 @@ pub struct SteamPresence {
     pub lobby_steam_id: Option<String>,
 }
 
-/// Discord Rich Presence activity snapshot for the active player.
+/// Discord Rich Presence / Discord SDK activity snapshot for the active player.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscordPresence {
     pub application_id: Option<String>,
@@ -30,10 +30,45 @@ pub struct DiscordPresence {
     pub details: Option<String>,
     /// Second line in Discord Rich Presence (often `"In Match"`, `"In Lobby"`, `"Matchmaking"`).
     pub state: Option<String>,
+    #[serde(default)]
+    pub party_id: Option<String>,
     pub party_size: Option<u32>,
     pub party_max: Option<u32>,
     pub start_timestamp: Option<i64>,
     pub end_timestamp: Option<i64>,
+    #[serde(default)]
+    pub assets_large_text: Option<String>,
+    #[serde(default)]
+    pub assets_small_text: Option<String>,
+    #[serde(default)]
+    pub has_join_secret: bool,
+    #[serde(default)]
+    pub has_match_secret: bool,
+}
+
+/// Basic Discord user metadata returned by Lanyard (`data.discord_user`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanyardUser {
+    pub id: String,
+    pub username: Option<String>,
+    pub global_name: Option<String>,
+}
+
+impl LanyardUser {
+    /// Returns the best human-readable label for UI display.
+    pub fn display_name(&self) -> Option<String> {
+        self.global_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string)
+    }
 }
 
 /// Xbox Live presence snapshot for the active player.
@@ -277,18 +312,78 @@ pub fn parse_steam_player_summary_json(json_text: &str) -> Option<SteamPresence>
     })
 }
 
-/// Parses Discord Rich Presence from Lanyard (`https://api.lanyard.rest/v1/users/<id>`),
-/// picking the first Playing activity (`type == 0`).
+fn non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn activity_richness_score(act: &Value) -> u8 {
+    let mut score = 0u8;
+    if non_empty_str(act.get("details")).is_some() {
+        score += 3;
+    }
+    if non_empty_str(act.get("state")).is_some() {
+        score += 3;
+    }
+    if act.get("party").is_some_and(|p| {
+        non_empty_str(p.get("id")).is_some()
+            || p.get("size").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+    }) {
+        score += 2;
+    }
+    if act.get("secrets").is_some_and(|s| {
+        non_empty_str(s.get("join")).is_some() || non_empty_str(s.get("match")).is_some()
+    }) {
+        score += 2;
+    }
+    if non_empty_str(act.get("application_id")).is_some() {
+        score += 1;
+    }
+    score
+}
+
+/// Parses Discord user identity from Lanyard (`https://api.lanyard.rest/v1/users/<id>`).
+pub fn parse_discord_lanyard_user_json(json_text: &str) -> Result<LanyardUser, String> {
+    let v: Value =
+        serde_json::from_str(json_text).map_err(|e| format!("Invalid Lanyard JSON: {e}"))?;
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        let msg = non_empty_str(v.get("error").and_then(|e| e.get("message")))
+            .unwrap_or_else(|| "Lanyard returned an error for this Discord user ID".into());
+        return Err(msg);
+    }
+    let du = v
+        .get("data")
+        .and_then(|d| d.get("discord_user"))
+        .ok_or_else(|| "Lanyard response missing discord_user".to_string())?;
+    let id = non_empty_str(du.get("id"))
+        .ok_or_else(|| "Lanyard response missing discord_user.id".to_string())?;
+    Ok(LanyardUser {
+        id,
+        username: non_empty_str(du.get("username")),
+        global_name: non_empty_str(du.get("global_name")),
+    })
+}
+
+/// Parses Discord Rich Presence / Discord SDK activity from Lanyard (`https://api.lanyard.rest/v1/users/<id>`),
+/// picking the richest Playing activity (`type == 0`).
 pub fn parse_discord_lanyard_json(json_text: &str) -> Option<DiscordPresence> {
     let v: Value = serde_json::from_str(json_text).ok()?;
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     let activities = v.get("data")?.get("activities")?.as_array()?;
 
-    // Discord activity type 0 = Playing a game.
+    // Discord activity type 0 = Playing a game. Prefer the activity with the richest SDK fields.
     let act = activities
         .iter()
-        .find(|a| a.get("type").and_then(Value::as_u64) == Some(0))?;
+        .filter(|a| a.get("type").and_then(Value::as_u64) == Some(0))
+        .max_by_key(|a| activity_richness_score(a))?;
 
-    let party_arr = act.get("party").and_then(|p| p.get("size")).and_then(Value::as_array);
+    let party = act.get("party");
+    let party_id = party.and_then(|p| non_empty_str(p.get("id")));
+    let party_arr = party.and_then(|p| p.get("size")).and_then(Value::as_array);
     let party_size = party_arr
         .and_then(|arr| arr.first())
         .and_then(Value::as_u64)
@@ -302,28 +397,31 @@ pub fn parse_discord_lanyard_json(json_text: &str) -> Option<DiscordPresence> {
     let start_timestamp = timestamps.and_then(|t| t.get("start")).and_then(Value::as_i64);
     let end_timestamp = timestamps.and_then(|t| t.get("end")).and_then(Value::as_i64);
 
+    let assets = act.get("assets");
+    let assets_large_text = assets.and_then(|a| non_empty_str(a.get("large_text")));
+    let assets_small_text = assets.and_then(|a| non_empty_str(a.get("small_text")));
+
+    let secrets = act.get("secrets");
+    let flags = act.get("flags").and_then(Value::as_u64).unwrap_or(0);
+    // Discord activity flag bit 1 (0x02) = JOIN.
+    let has_join_secret = secrets.and_then(|s| non_empty_str(s.get("join"))).is_some()
+        || (flags & 0x02) != 0;
+    let has_match_secret = secrets.and_then(|s| non_empty_str(s.get("match"))).is_some();
+
     Some(DiscordPresence {
-        application_id: act
-            .get("application_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        name: act.get("name").and_then(Value::as_str).map(ToString::to_string),
-        details: act
-            .get("details")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        state: act
-            .get("state")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        application_id: non_empty_str(act.get("application_id")),
+        name: non_empty_str(act.get("name")),
+        details: non_empty_str(act.get("details")),
+        state: non_empty_str(act.get("state")),
+        party_id,
         party_size,
         party_max,
         start_timestamp,
         end_timestamp,
+        assets_large_text,
+        assets_small_text,
+        has_join_secret,
+        has_match_secret,
     })
 }
 
@@ -638,25 +736,47 @@ mod tests {
         let json = r#"{
             "success": true,
             "data": {
+                "discord_user": {
+                    "id": "123456789012345678",
+                    "username": "spartan117",
+                    "global_name": "Master Chief"
+                },
                 "activities": [
                     { "type": 4, "name": "Custom Status" },
+                    { "type": 0, "name": "Launcher" },
                     {
                         "type": 0,
                         "application_id": "651565400422416384",
                         "name": "Halo: The Master Chief Collection",
                         "details": "Halo 3: Team Slayer",
                         "state": "In Match",
-                        "party": { "size": [4, 8] },
+                        "party": { "id": "party-abc-123", "size": [4, 8] },
+                        "assets": { "large_text": "Guardian", "small_text": "Ranked" },
+                        "secrets": { "join": "join-secret", "match": "match-secret" },
+                        "flags": 2,
                         "timestamps": { "start": 1700000000 }
                     }
                 ]
             }
         }"#;
+        let user = parse_discord_lanyard_user_json(json).unwrap();
+        assert_eq!(user.id, "123456789012345678");
+        assert_eq!(user.display_name().as_deref(), Some("Master Chief"));
+
         let d = parse_discord_lanyard_json(json).unwrap();
         assert_eq!(d.details.as_deref(), Some("Halo 3: Team Slayer"));
         assert_eq!(d.state.as_deref(), Some("In Match"));
+        assert_eq!(d.party_id.as_deref(), Some("party-abc-123"));
         assert_eq!(d.party_size, Some(4));
         assert_eq!(d.party_max, Some(8));
+        assert_eq!(d.assets_large_text.as_deref(), Some("Guardian"));
+        assert_eq!(d.assets_small_text.as_deref(), Some("Ranked"));
+        assert!(d.has_join_secret);
+        assert!(d.has_match_secret);
+
+        let err_json = r#"{"success":false,"error":{"code":"user_not_monitored","message":"User is not being monitored by Lanyard"}}"#;
+        assert!(parse_discord_lanyard_json(err_json).is_none());
+        assert!(parse_discord_lanyard_user_json(err_json).is_err());
     }
 
     #[test]

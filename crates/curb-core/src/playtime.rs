@@ -449,6 +449,9 @@ pub struct PlaytimeRuleStatus {
     pub detector_name: Option<String>,
     #[serde(default)]
     pub live_telemetry: Option<String>,
+    /// `true` when at least one matching process for this rule is currently running.
+    #[serde(default)]
+    pub is_running: bool,
 }
 
 /// 1-minute usage bucket for rolling-hour interval caps.

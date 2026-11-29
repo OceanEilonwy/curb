@@ -231,9 +231,12 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
                         snap.steam.as_ref().and_then(|s| s.game_server_ip.as_deref())
                     );
                     println!(
-                        "    Discord      : {:?} / {:?}",
+                        "    Discord      : {:?} / {:?} (party={:?}, size={:?}/{:?})",
                         snap.discord.as_ref().and_then(|d| d.details.as_deref()),
-                        snap.discord.as_ref().and_then(|d| d.state.as_deref())
+                        snap.discord.as_ref().and_then(|d| d.state.as_deref()),
+                        snap.discord.as_ref().and_then(|d| d.party_id.as_deref()),
+                        snap.discord.as_ref().and_then(|d| d.party_size),
+                        snap.discord.as_ref().and_then(|d| d.party_max)
                     );
                     println!(
                         "    Xbox Live    : {:?}",

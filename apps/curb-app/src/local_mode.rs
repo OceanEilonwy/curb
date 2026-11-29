@@ -250,6 +250,7 @@ impl LocalStandardRuntime {
                         None
                     },
                     live_telemetry: None,
+                    is_running: false,
                 })
             })
             .collect();

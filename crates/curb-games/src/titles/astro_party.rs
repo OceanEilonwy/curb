@@ -1,15 +1,17 @@
 use crate::{
-    AwarenessLevel, GameDetectorInfo, GameState, MatchDetection, MatchStateDetector,
-    PresenceSnapshot, PresenceSource, SteamPresence,
+    AwarenessLevel, DiscordPresence, GameDetectorInfo, GameState, MatchDetection,
+    MatchStateDetector, PresenceSnapshot, PresenceSource, SteamPresence,
 };
 
 pub const APP_ID_ASTRO_PARTY_EX: u32 = 4_178_190;
 
 /// Lobby-state detector for **Astro Party EX** (Steam AppID `4178190`).
 ///
-/// Uses Steam Web API (`ISteamUser/GetPlayerSummaries`) `lobbysteamid` and `gameserverip`
-/// to detect when the player is in an active multiplayer lobby/session vs back in the main menu.
-/// Returns [`GameState::Unknown`] whenever Steam presence is missing or belongs to another game.
+/// Uses Steam Web API (`ISteamUser/GetPlayerSummaries` `lobbysteamid` / `gameserverip`)
+/// and Discord Rich Presence / Discord SDK via Lanyard (`party.id`, `party.size`, `secrets.join`,
+/// `details`/`state`) to detect when the player is in an active multiplayer lobby/session vs
+/// back in the main menu.
+/// Returns [`GameState::Unknown`] whenever presence is missing or belongs to another game.
 #[derive(Debug, Default)]
 pub struct AstroPartyDetector;
 
@@ -27,6 +29,13 @@ impl AstroPartyDetector {
                 .is_some_and(|name| name.to_ascii_lowercase().contains("astro party")),
         }
     }
+
+    fn is_astro_party_discord(discord: &DiscordPresence) -> bool {
+        discord
+            .name
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().contains("astro party"))
+    }
 }
 
 impl MatchStateDetector for AstroPartyDetector {
@@ -34,17 +43,22 @@ impl MatchStateDetector for AstroPartyDetector {
         GameDetectorInfo {
             app_id: APP_ID_ASTRO_PARTY_EX,
             title: "Astro Party EX",
-            plugin_name: "Astro Party EX (Steam Lobby)",
+            plugin_name: "Astro Party EX (Steam / Discord)",
             awareness: AwarenessLevel::LobbyAware,
-            signal_summary: "Steam Web API lobby and server presence (lobbysteamid / gameserverip)",
+            signal_summary: "Steam Web API lobby/server presence and Discord SDK via Lanyard",
             default_max_overtime_minutes: 30,
             exe_hints: &["AstroPartyEX.exe", "Astro Party EX.exe", "AstroPartyEX"],
         }
     }
 
     fn detect(&mut self, presence: &PresenceSnapshot) -> MatchDetection {
-        if let Some(steam) = &presence.steam {
-            if Self::is_astro_party_presence(steam) {
+        let steam_matches = presence
+            .steam
+            .as_ref()
+            .is_some_and(Self::is_astro_party_presence);
+
+        if steam_matches {
+            if let Some(steam) = &presence.steam {
                 if let Some(lobby_id) = steam
                     .lobby_steam_id
                     .as_deref()
@@ -71,19 +85,102 @@ impl MatchStateDetector for AstroPartyDetector {
                         end_debounce_secs: 10,
                     };
                 }
-                return MatchDetection {
-                    state: GameState::Menu,
-                    source: PresenceSource::SteamLobby,
-                    reason: "Steam: Astro Party EX (in menu)".into(),
-                    end_debounce_secs: 10,
-                };
             }
+        }
+
+        if let Some(discord) = &presence.discord {
+            if Self::is_astro_party_discord(discord) {
+                if let Some(party_id) = discord
+                    .party_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return MatchDetection {
+                        state: GameState::Lobby,
+                        source: PresenceSource::DiscordRichPresence,
+                        reason: format!("Discord SDK party: {party_id}"),
+                        end_debounce_secs: 10,
+                    };
+                }
+                if let Some(size) = discord.party_size {
+                    let max_str = discord
+                        .party_max
+                        .map(|m| format!("/{m}"))
+                        .unwrap_or_default();
+                    return MatchDetection {
+                        state: GameState::Lobby,
+                        source: PresenceSource::DiscordRichPresence,
+                        reason: format!("Discord SDK party size: {size}{max_str}"),
+                        end_debounce_secs: 10,
+                    };
+                }
+                if discord.has_join_secret || discord.has_match_secret {
+                    return MatchDetection {
+                        state: GameState::Lobby,
+                        source: PresenceSource::DiscordRichPresence,
+                        reason: "Discord SDK active session secret".into(),
+                        end_debounce_secs: 10,
+                    };
+                }
+                let combined = match (&discord.details, &discord.state) {
+                    (Some(d), Some(s)) => format!("{d} — {s}"),
+                    (Some(d), None) => d.clone(),
+                    (None, Some(s)) => s.clone(),
+                    (None, None) => String::new(),
+                };
+                let lower = combined.to_ascii_lowercase();
+                if ["lobby", "in match", "playing", "online", "room", "versus", "co-op"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return MatchDetection {
+                        state: GameState::Lobby,
+                        source: PresenceSource::DiscordRichPresence,
+                        reason: format!("Discord: \"{combined}\""),
+                        end_debounce_secs: 10,
+                    };
+                }
+                if ["menu", "main menu", "title", "idle"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return MatchDetection {
+                        state: GameState::Menu,
+                        source: PresenceSource::DiscordRichPresence,
+                        reason: format!("Discord: \"{combined}\""),
+                        end_debounce_secs: 10,
+                    };
+                }
+            }
+        }
+
+        if steam_matches {
+            return MatchDetection {
+                state: GameState::Menu,
+                source: PresenceSource::SteamLobby,
+                reason: "Steam: Astro Party EX (in menu)".into(),
+                end_debounce_secs: 10,
+            };
+        }
+
+        if presence
+            .discord
+            .as_ref()
+            .is_some_and(Self::is_astro_party_discord)
+        {
+            return MatchDetection {
+                state: GameState::Menu,
+                source: PresenceSource::DiscordRichPresence,
+                reason: "Discord: Astro Party EX (in menu)".into(),
+                end_debounce_secs: 10,
+            };
         }
 
         MatchDetection {
             state: GameState::Unknown,
             source: PresenceSource::None,
-            reason: "No confident Steam presence for Astro Party EX".into(),
+            reason: "No confident Steam or Discord presence for Astro Party EX".into(),
             end_debounce_secs: 10,
         }
     }
@@ -194,5 +291,32 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(det.detect(&snap).state, GameState::Unknown);
+    }
+
+    #[test]
+    fn detects_lobby_and_menu_from_discord_sdk_via_lanyard() {
+        let mut det = AstroPartyDetector::new();
+
+        let mut snap = PresenceSnapshot::empty(APP_ID_ASTRO_PARTY_EX);
+        snap.discord = Some(DiscordPresence {
+            name: Some("Astro Party EX".into()),
+            party_id: Some("astro-lobby-123".into()),
+            party_size: Some(2),
+            party_max: Some(4),
+            ..Default::default()
+        });
+        let res = det.detect(&snap);
+        assert_eq!(res.state, GameState::Lobby);
+        assert_eq!(res.source, PresenceSource::DiscordRichPresence);
+        assert!(res.reason.contains("astro-lobby-123"));
+
+        snap.discord = Some(DiscordPresence {
+            name: Some("Astro Party EX".into()),
+            details: Some("Main Menu".into()),
+            ..Default::default()
+        });
+        let menu_res = det.detect(&snap);
+        assert_eq!(menu_res.state, GameState::Menu);
+        assert_eq!(menu_res.source, PresenceSource::DiscordRichPresence);
     }
 }

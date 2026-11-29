@@ -224,6 +224,7 @@ where
                         awareness,
                         detector_name,
                         live_telemetry: None,
+                        is_running: false,
                     },
                 );
             }
@@ -295,6 +296,22 @@ where
                     }
                     if let Some(ref xsts) = presence_accounts.xbox_xsts_token {
                         presence_cfg.xbox_xsts_token = Some(xsts.clone());
+                    }
+                    if let Some(id) = presence_accounts
+                        .discord_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        presence_cfg.discord_user_id = Some(id.to_string());
+                    }
+                    if let Some(url) = presence_accounts
+                        .discord_lanyard_base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        presence_cfg.discord_lanyard_base_url = Some(url.to_string());
                     }
 
                     let snap = st.poller.poll(app_id, pids, &presence_cfg).await;
@@ -407,6 +424,7 @@ where
                 awareness,
                 detector_name,
                 live_telemetry,
+                is_running,
             },
         );
     }
@@ -447,6 +465,7 @@ mod e2e_tests {
         steam_summary_game_name: Option<String>,
         steam_summary_lobby_id: Option<String>,
         steam_summary_server_ip: Option<String>,
+        discord_lanyard_json: Option<String>,
         requests: Vec<(String, String)>, // (request_line, headers)
     }
 
@@ -505,6 +524,12 @@ mod e2e_tests {
                                 .to_string(),
                                 None => r#"{"persona_name":"TestPlayer"}"#.to_string(),
                             })
+                        } else if path.starts_with("/v1/users/") {
+                            Some(
+                                st.discord_lanyard_json
+                                    .clone()
+                                    .unwrap_or_else(|| r#"{"success":true,"data":{"activities":[]}}"#.to_string()),
+                            )
                         } else if path.starts_with("/ISteamUser/GetPlayerSummaries/v2/") {
                             let mut player = serde_json::Map::new();
                             if let Some(app_id) = st.steam_summary_app_id {
@@ -755,6 +780,7 @@ mod e2e_tests {
                 steam_id64: None,
                 steam_display_name: None,
                 steam_api_key: None,
+                ..Default::default()
             },
         });
         let status_connected = snapshot_status(&eng, rule_id);
@@ -1245,6 +1271,174 @@ mod e2e_tests {
         let status = snapshot_status(&eng, rule_id);
         assert_eq!(status.awareness, AwarenessLevel::LobbyAware);
         assert_eq!(status.chip_state, PlaytimeChipState::ExtraTime);
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_fake_lanyard_discord_sdk_drives_match_aware_and_lobby_aware() {
+        let dir = std::env::temp_dir().join(format!("curb_e2e_lanyard_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+        let alice = OsUserKey::linux_uid(1000);
+        let eng = hub.engine_for_user(&alice).unwrap();
+
+        let tok = match eng.handle_request(IpcRequest::Unlock {
+            password: "alice-e2e-password".into(),
+        }) {
+            IpcResponse::Unlocked { token, .. } => token,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let halo_rule_id = Uuid::new_v4();
+        let astro_rule_id = Uuid::new_v4();
+        let _ = eng.handle_request(IpcRequest::UpsertRule {
+            token: tok.clone(),
+            rule: make_halo_rule(halo_rule_id, 1), // 1m daily budget
+        });
+        let _ = eng.handle_request(IpcRequest::UpsertRule {
+            token: tok.clone(),
+            rule: make_astro_party_rule(astro_rule_id, 1, 30), // 1m daily budget
+        });
+
+        let fake_state = Arc::new(Mutex::new(FakePresenceState {
+            discord_lanyard_json: Some(
+                r#"{
+                    "success": true,
+                    "data": {
+                        "discord_user": { "id": "123456789012345678", "username": "pilot" },
+                        "activities": [{
+                            "type": 0,
+                            "name": "Halo: The Master Chief Collection",
+                            "details": "Halo 3: Team Slayer",
+                            "state": "In Match"
+                        }]
+                    }
+                }"#
+                .into(),
+            ),
+            ..Default::default()
+        }));
+        let (base_url, server_handle) = spawn_fake_presence_server(fake_state.clone()).await;
+
+        // Connect ONLY Discord via Lanyard (no Steam, no Xbox Live).
+        let _ = eng.handle_request(IpcRequest::SetPresenceAccounts {
+            token: tok,
+            accounts: PresenceAccountsConfig {
+                discord_user_id: Some("123456789012345678".into()),
+                discord_username: Some("pilot".into()),
+                discord_lanyard_base_url: Some(base_url),
+                ..Default::default()
+            },
+        });
+
+        let halo_status = snapshot_status(&eng, halo_rule_id);
+        assert!(halo_status.first_class);
+        assert_eq!(halo_status.awareness, AwarenessLevel::MatchAware);
+        let astro_status = snapshot_status(&eng, astro_rule_id);
+        assert!(astro_status.first_class);
+        assert_eq!(astro_status.awareness, AwarenessLevel::LobbyAware);
+
+        let mut st = TenantPlaytimeState {
+            poller: PresencePoller::with_cache_ttl(Duration::from_secs(0)),
+            ..Default::default()
+        };
+        let now_local = Local::now();
+
+        // 1. Halo MCC in match via Lanyard -> protects overtime in FinishingMatch.
+        let reconciled = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            65,
+            now_local,
+            None,
+            |_, hints, _| {
+                if hints.iter().any(|h| h.contains("MCC")) {
+                    vec![7001]
+                } else {
+                    vec![]
+                }
+            },
+        )
+        .await;
+        assert!(!reconciled);
+        let halo_match = snapshot_status(&eng, halo_rule_id);
+        assert_eq!(halo_match.chip_state, PlaytimeChipState::FinishingMatch);
+        assert!(halo_match
+            .live_telemetry
+            .as_deref()
+            .is_some_and(|t| t.contains("Discord:")));
+
+        // 2. Astro Party EX in Discord SDK party via Lanyard -> LobbyAware protects lobby in FinishingMatch.
+        fake_state.lock().unwrap().discord_lanyard_json = Some(
+            r#"{
+                "success": true,
+                "data": {
+                    "activities": [{
+                        "type": 0,
+                        "name": "Astro Party EX",
+                        "party": { "id": "astro-sdk-party-99", "size": [3, 4] }
+                    }]
+                }
+            }"#
+            .into(),
+        );
+        let _ = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            65,
+            now_local,
+            None,
+            |_, hints, _| {
+                if hints.iter().any(|h| h.contains("AstroPartyEX")) {
+                    vec![7002]
+                } else {
+                    vec![]
+                }
+            },
+        )
+        .await;
+        let astro_lobby = snapshot_status(&eng, astro_rule_id);
+        assert_eq!(astro_lobby.chip_state, PlaytimeChipState::FinishingMatch);
+        assert!(astro_lobby
+            .live_telemetry
+            .as_deref()
+            .is_some_and(|t| t.contains("astro-sdk-party-99")));
+
+        // 3. Astro Party EX returns to Main Menu -> LobbyAware cuts access (Overtime).
+        fake_state.lock().unwrap().discord_lanyard_json = Some(
+            r#"{
+                "success": true,
+                "data": {
+                    "activities": [{
+                        "type": 0,
+                        "name": "Astro Party EX",
+                        "details": "Main Menu"
+                    }]
+                }
+            }"#
+            .into(),
+        );
+        let _ = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            5,
+            now_local,
+            None,
+            |_, hints, _| {
+                if hints.iter().any(|h| h.contains("AstroPartyEX")) {
+                    vec![7002]
+                } else {
+                    vec![]
+                }
+            },
+        )
+        .await;
+        let astro_menu = snapshot_status(&eng, astro_rule_id);
+        assert_eq!(astro_menu.chip_state, PlaytimeChipState::Overtime);
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

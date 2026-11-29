@@ -243,6 +243,10 @@ impl EngineState {
                 .playtime_statuses
                 .get(&rule.id)
                 .and_then(|s| s.live_telemetry.clone());
+            let prev_is_running = self
+                .playtime_statuses
+                .get(&rule.id)
+                .is_some_and(|s| s.is_running);
 
             if let Some(limit) = &rule.playtime_limit {
                 let limits_active =
@@ -290,6 +294,7 @@ impl EngineState {
                         awareness,
                         detector_name,
                         live_telemetry: prev_telemetry,
+                        is_running: prev_is_running,
                     },
                 );
             } else if first_class {
@@ -308,6 +313,7 @@ impl EngineState {
                         awareness,
                         detector_name,
                         live_telemetry: prev_telemetry,
+                        is_running: prev_is_running,
                     },
                 );
             }
@@ -2331,6 +2337,7 @@ mod tests {
                 steam_id64: None,
                 steam_display_name: None,
                 steam_api_key: None,
+                ..Default::default()
             },
         });
         {
