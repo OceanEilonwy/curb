@@ -12,7 +12,13 @@ export component SetupView inherits Rectangle {
     in-out property <string> confirm-password: "";
     in property <bool> busy: false;
     in property <string> error-text: "";
+    // Pre-flight environment check banner (0 = pass, 1 = warn, 2 = fail)
+    in property <int> preflight-severity: 0;
+    in property <string> preflight-title: "";
+    in property <string> preflight-message: "";
+    in property <bool> preflight-requires-continue: false;
 
+    callback mode-choice-changed(bool);
     callback submit-full();
     callback submit-standard(string, string);
     callback create-remote-invite();
@@ -110,6 +116,56 @@ export component SetupView inherits Rectangle {
             if root.step == 0: VerticalLayout {
                 spacing: 12px;
 
+            // Pre-flight environment & account check banner
+            if root.preflight-title != "": Rectangle {
+                border-radius: 12px;
+                background: root.preflight-severity == 0
+                    ? Theme.green-soft
+                    : root.preflight-severity == 1 ? Theme.amber-soft : Theme.red-soft;
+                border-width: 1px;
+                border-color: root.preflight-severity == 0
+                    ? Theme.green-text
+                    : root.preflight-severity == 1 ? Theme.amber-text : Theme.red-text;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 5px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+
+                        if root.preflight-severity == 0: CheckIcon {
+                            color: Theme.green-text;
+                            size: 13px;
+                        }
+                        if root.preflight-severity != 0: WarnIcon {
+                            color: root.preflight-severity == 1 ? Theme.amber-text : Theme.red-text;
+                            size: 13px;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.preflight-title;
+                            color: root.preflight-severity == 0
+                                ? Theme.green-text
+                                : root.preflight-severity == 1 ? Theme.amber-text : Theme.red-text;
+                            font-size: 12px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Text {
+                        text: root.preflight-message;
+                        color: root.preflight-severity == 0
+                            ? Theme.green-text
+                            : root.preflight-severity == 1 ? Theme.amber-text : Theme.red-text;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
             // Option 1: Full Protection
             Rectangle {
                 border-radius: 12px;
@@ -125,6 +181,7 @@ export component SetupView inherits Rectangle {
                     mouse-cursor: root.busy ? default : pointer;
                     clicked => {
                         root.choice-is-full = true;
+                        root.mode-choice-changed(true);
                     }
                 }
 
@@ -216,6 +273,7 @@ export component SetupView inherits Rectangle {
                     mouse-cursor: root.busy ? default : pointer;
                     clicked => {
                         root.choice-is-full = false;
+                        root.mode-choice-changed(false);
                     }
                 }
 
@@ -627,10 +685,17 @@ export component SetupView inherits Rectangle {
 
                 if root.step == 0: Text {
                     horizontal-stretch: 1;
-                    text: root.choice-is-full ? "Will prompt for system administrator" : "Runs in your user account";
-                    color: Theme.text-muted;
+                    text: root.choice-is-full
+                        ? (root.preflight-requires-continue
+                            ? "Admin account · not tamper-resistant"
+                            : "Will prompt for system administrator")
+                        : "Runs in your user account";
+                    color: root.choice-is-full && root.preflight-requires-continue
+                        ? Theme.amber-text
+                        : Theme.text-muted;
                     font-size: 12px;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                 }
 
                 if root.step == 1: Rectangle {
@@ -657,7 +722,9 @@ export component SetupView inherits Rectangle {
                     horizontal-stretch: 0;
                     height: 34px;
                     border-radius: 8px;
-                    background: cta-ta.has-hover && !root.busy ? Theme.accent-hover : Theme.accent;
+                    background: (root.step == 0 && root.choice-is-full && root.preflight-requires-continue)
+                        ? Theme.amber-solid
+                        : (cta-ta.has-hover && !root.busy ? Theme.accent-hover : Theme.accent);
                     opacity: root.busy ? 0.60 : 1.0;
 
                     HorizontalLayout {
@@ -667,20 +734,26 @@ export component SetupView inherits Rectangle {
                         cross-axis-alignment: center;
 
                         if root.busy: LoadingDots {
-                            color: #ffffff;
+                            color: (root.step == 0 && root.choice-is-full && root.preflight-requires-continue)
+                                ? Theme.amber-on-solid
+                                : #ffffff;
                         }
 
                         Text {
                             text: root.step == 0
                                 ? (root.busy
                                     ? (root.choice-is-full ? "Installing Service…" : "Starting…")
-                                    : (root.choice-is-full ? "Set Up Full Protection" : "Start Standard Mode"))
+                                    : (root.choice-is-full
+                                        ? (root.preflight-requires-continue ? "Continue Anyway" : "Set Up Full Protection")
+                                        : "Start Standard Mode"))
                                 : root.admin-is-remote
                                     ? (root.busy
                                         ? "Creating Invite…"
                                         : (root.invite-code != "" ? "Continue to Curb" : "Create Friend Invite"))
                                     : (root.busy ? "Saving…" : "Set Local Password");
-                            color: #ffffff;
+                            color: (root.step == 0 && root.choice-is-full && root.preflight-requires-continue)
+                                ? Theme.amber-on-solid
+                                : #ffffff;
                             font-size: 12px;
                             font-weight: 600;
                             vertical-alignment: center;

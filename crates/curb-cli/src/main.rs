@@ -3,10 +3,15 @@ mod profile;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use curb_core::adaptors::{DnsManager, FirewallManager, ServiceManager};
 use curb_core::auth::hash_password;
 use curb_core::config::EnforcementMode;
+use curb_core::install_check::{
+    evaluate_installation, infer_expected_mode, CheckSeverity, ExpectedInstallMode,
+    HostEnvironment,
+};
+use curb_core::ipc::{ProtectionTier, ServiceSnapshot};
 use curb_core::presets::{DefaultPresetHost, PresetHost};
 use curb_core::store::{load_auth, load_config, load_usage, save_auth, save_config, save_usage};
 
@@ -39,10 +44,34 @@ enum PlaytimeCommands {
     EnableAll,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VerifyExpectArg {
+    /// Auto-detect expected mode from installed service and account privilege.
+    Auto,
+    /// Expect Full Protection on a Standard (non-admin) user account (tamper-resistant).
+    FullTamperResistant,
+    /// Expect Full Protection on an OS Administrator account (self-control / honor-system).
+    FullSelfControl,
+    /// Expect Standard Mode (per-user proxy, no admin).
+    Standard,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Show current Curb enforcement mode, rule count, and password status.
     Status,
+    /// Verify that Curb is installed and configured correctly for the expected protection mode.
+    Verify {
+        /// Expected installation mode to check against.
+        #[arg(long, value_enum, default_value_t = VerifyExpectArg::Auto)]
+        expect: VerifyExpectArg,
+        /// Output machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+        /// Exit with non-zero status on warnings as well as failures.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Interactively profile a Steam game across Menu, Lobby, and Playing states
     /// to calibrate match-aware playtime detectors.
     Profile {
@@ -197,6 +226,78 @@ fn main() {
                     "not set"
                 }
             );
+        }
+
+        Commands::Verify {
+            expect,
+            json,
+            strict,
+        } => {
+            let env = inspect_cli_host_environment();
+            let cfg = load_config(&data_dir).unwrap_or_default();
+            let auth = load_auth(&data_dir).ok().flatten();
+            let has_admin = auth.as_ref().is_some_and(|a| a.has_any_admin());
+            let synthetic_snap = ServiceSnapshot {
+                config: cfg,
+                password_configured: auth.as_ref().is_some_and(|a| a.has_local_password()),
+                has_any_admin: has_admin,
+                blocked_events: Vec::new(),
+                active_wfp_filters: if env.firewall_active { 1 } else { 0 },
+                protection_tier: if env.service_running || env.service_installed {
+                    ProtectionTier::FullService
+                } else {
+                    ProtectionTier::Unconfigured
+                },
+                service_version: env!("CARGO_PKG_VERSION").to_string(),
+                playtime_statuses: Vec::new(),
+                remote_status: Default::default(),
+                reapproval_needed_rule_ids: Vec::new(),
+            };
+            let expected_mode = match expect {
+                VerifyExpectArg::Auto => infer_expected_mode(&env, Some(&synthetic_snap)),
+                VerifyExpectArg::FullTamperResistant => ExpectedInstallMode::FullTamperResistant,
+                VerifyExpectArg::FullSelfControl => ExpectedInstallMode::FullSelfControl,
+                VerifyExpectArg::Standard => ExpectedInstallMode::StandardMode,
+            };
+            let report = evaluate_installation(&env, Some(&synthetic_snap), expected_mode);
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("Curb Installation Verification");
+                println!("Expected Mode : {}", report.expected_mode.display_label());
+                println!("Account       : {}", env.account_privilege.display_label());
+                println!("Install Scope : {}", env.install_scope.display_label());
+                println!();
+                for item in &report.items {
+                    let tag = match item.severity {
+                        CheckSeverity::Pass => "[PASS]",
+                        CheckSeverity::Warn => "[WARN]",
+                        CheckSeverity::Fail => "[FAIL]",
+                    };
+                    println!("{tag} {:<24} {}", item.label, item.detail);
+                    if let Some(rem) = &item.remediation {
+                        println!("       -> {rem}");
+                    }
+                }
+                println!();
+                match report.overall_severity() {
+                    CheckSeverity::Pass => println!("Result: All checks passed."),
+                    CheckSeverity::Warn => {
+                        println!("Result: Passed with warnings (review items above).")
+                    }
+                    CheckSeverity::Fail => {
+                        println!("Result: Verification failed (fix [FAIL] items above).")
+                    }
+                }
+            }
+
+            if report.has_failures() || (strict && report.has_warnings()) {
+                std::process::exit(1);
+            }
         }
 
         Commands::Profile {
@@ -547,6 +648,21 @@ fn remove_unmanaged_linux_files() -> Vec<&'static str> {
     removed
 }
 
+fn inspect_cli_host_environment() -> HostEnvironment {
+    #[cfg(windows)]
+    {
+        curb_windows::inspect_windows_host_environment()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        curb_xdg::inspect_linux_host_environment()
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        HostEnvironment::default()
+    }
+}
+
 /// Purges Curb firewall objects, restores original DNS settings, and removes
 /// persisted `config.json`, `auth.json`, and `dns_backup.json` from `data_dir`.
 fn reset_data_dir(data_dir: &Path, adaptors: Option<&CliAdaptors>) {
@@ -559,6 +675,9 @@ fn reset_data_dir(data_dir: &Path, adaptors: Option<&CliAdaptors>) {
         }
     }
     for file in [
+        curb_core::store::db_path(data_dir),
+        data_dir.join("curb.db-wal"),
+        data_dir.join("curb.db-shm"),
         curb_core::store::config_path(data_dir),
         curb_core::store::auth_path(data_dir),
         curb_core::store::dns_backup_path(data_dir),

@@ -39,11 +39,11 @@ Most internet blockers rely on browser extensions or domain blocklists that are 
 
 ## Quick Setup (Windows)
 
-1. **[Download Curb for Windows](https://github.com/OceanEilonwy/curb/releases/latest)** (`curb-windows-x64-setup.exe`) and run the one-click installer—everything is bundled inside, and **no admin account is needed to install**.
-2. Open **Curb** and choose your mode:
+1. **[Download Curb for Windows](https://github.com/OceanEilonwy/curb/releases/latest)** (`curb-windows-x64-setup.exe`) and run the installer. **All Users (`Program Files\Curb`)** is selected by default so an administrator can install Curb once and protect any Standard (non-admin) user account on the PC (a per-user option is also available with guided instructions).
+2. Open **Curb** and choose your mode (Curb checks your Windows account privileges upfront and warns if you are signed into an Administrator account):
    - **Full Protection (Recommended):** One click + a single Windows Admin prompt sets up the locked system firewall automatically.
    - **Standard Mode (No Admin):** Starts immediately in your user account with zero admin needed (upgrade to Full Protection anytime in Settings).
-3. Pick your **Curb password** right in the app and toggle on **Steam** or any apps and games you want online.
+3. Pick your **Curb password** or add a **Remote Friend Admin** right in the app, toggle on **Steam** or any apps you want online, and check **Settings → Installation Health** (or run `curb-cli verify`) to confirm your setup matches your expectations.
 
 ## Quick Setup (Linux)
 

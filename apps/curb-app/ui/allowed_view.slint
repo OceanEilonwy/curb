@@ -45,6 +45,7 @@ export component AllowedView inherits CurbScrollView {
     callback open-add-domain(string);
     callback remove-rule-domain(string, int);
     callback delete-rule(string);
+    callback reapprove-rule(string);
     callback toggle-rule-playtime(string);
     callback set-rule-playtime-mode(string, int);
     callback set-rule-playtime-daily(string, string);
@@ -618,23 +619,81 @@ export component AllowedView inherits CurbScrollView {
                                 }
 
                                 if !rule.playtime-enabled: HorizontalLayout {
-                                    spacing: 5px;
+                                    spacing: 6px;
                                     alignment: start;
                                     cross-axis-alignment: center;
 
-                                    if rule.signed: CheckIcon {
-                                        color: Theme.green-text;
-                                        size: 12px;
+                                    if rule.signed: HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: start;
+                                        cross-axis-alignment: center;
+
+                                        CheckIcon {
+                                            color: Theme.green-text;
+                                            size: 12px;
+                                        }
+                                        Text {
+                                            text: "Updates automatically";
+                                            color: Theme.green-text;
+                                            font-size: 12px;
+                                            overflow: elide;
+                                        }
                                     }
-                                    if !rule.signed: WarnIcon {
-                                        color: Theme.amber-text;
-                                        size: 12px;
+
+                                    if !rule.signed && rule.is-hash: Rectangle {
+                                        height: 18px;
+                                        border-radius: 4px;
+                                        background: rule.needs-reapproval ? Theme.amber-soft : Theme.sub;
+                                        border-width: 1px;
+                                        border-color: rule.needs-reapproval ? Theme.amber-solid : Theme.border;
+
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: 4px;
+                                            alignment: center;
+                                            cross-axis-alignment: center;
+
+                                            if rule.needs-reapproval: WarnIcon {
+                                                color: Theme.amber-text;
+                                                size: 10px;
+                                            }
+                                            Text {
+                                                text: rule.needs-reapproval ? "Hash · Re-approve" : "Hash";
+                                                color: rule.needs-reapproval ? Theme.amber-text : Theme.text-sec;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
                                     }
-                                    Text {
-                                        text: rule.signed ? "Updates automatically" : "Needs re-approval after updates";
-                                        color: rule.signed ? Theme.green-text : Theme.amber-text;
-                                        font-size: 12px;
-                                        overflow: elide;
+                                }
+
+                                if rule.playtime-enabled && rule.needs-reapproval: Rectangle {
+                                    height: 18px;
+                                    border-radius: 4px;
+                                    background: Theme.amber-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.amber-solid;
+
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 4px;
+                                        alignment: center;
+                                        cross-axis-alignment: center;
+
+                                        WarnIcon {
+                                            color: Theme.amber-text;
+                                            size: 10px;
+                                        }
+                                        Text {
+                                            text: "Re-approve update";
+                                            color: Theme.amber-text;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                 }
                             }
@@ -716,6 +775,84 @@ export component AllowedView inherits CurbScrollView {
                         padding-top: 12px;
                         padding-bottom: 12px;
                         spacing: 10px;
+
+                        if rule.needs-reapproval: Rectangle {
+                            border-radius: 8px;
+                            background: Theme.amber-soft;
+                            border-width: 1px;
+                            border-color: Theme.amber-solid;
+
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 10px;
+                                alignment: space-between;
+                                cross-axis-alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    horizontal-stretch: 1;
+                                    cross-axis-alignment: center;
+
+                                    WarnIcon {
+                                        color: Theme.amber-text;
+                                        size: 16px;
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        horizontal-stretch: 1;
+
+                                        Text {
+                                            text: "Updated app wants to make new connections";
+                                            color: Theme.amber-text;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Previously used connections still work. Re-approve to allow the updated version.";
+                                            color: Theme.text-sec;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    background: reapprove-ta.has-hover ? Theme.amber-solid : Theme.amber-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.amber-solid;
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: rule.busy ? "Approving..." : "Re-approve";
+                                            color: reapprove-ta.has-hover ? Theme.amber-on-solid : Theme.amber-text;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    reapprove-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        enabled: !rule.busy;
+                                        clicked => {
+                                            if (root.unlocked) {
+                                                root.reapprove-rule(rule.id);
+                                            } else {
+                                                root.require-unlock();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         // Steam Playtime Limit Section
                         if rule.is-steam-game: VerticalLayout {

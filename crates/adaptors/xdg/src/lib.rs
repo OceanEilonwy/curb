@@ -6,6 +6,8 @@ use std::process::Command;
 pub mod icons;
 
 use curb_core::adaptors::{AppIcon, AppIconRequest, DesktopIntegration};
+use curb_core::install_check::{AccountPrivilege, HostEnvironment, InstallScope};
+use curb_core::ipc::LINUX_UNIX_SOCKET_PATH;
 use curb_core::store::LINUX_SYSTEM_DATA_DIR;
 
 /// Detected Linux desktop environment or Wayland compositor.
@@ -378,6 +380,10 @@ impl DesktopIntegration for XdgDesktopIntegration {
 
     fn resolve_app_icon(&self, req: &AppIconRequest<'_>) -> Option<AppIcon> {
         icons::resolve_app_icon(req)
+    }
+
+    fn inspect_host_environment(&self) -> HostEnvironment {
+        inspect_linux_host_environment()
     }
 }
 
@@ -880,5 +886,240 @@ Exec=env MOZ_ENABLE_WAYLAND=1 /usr/lib/firefox/firefox %u
         assert!(!home.join(".local/share/curb-user").exists());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parses_admin_groups_from_etc_group() {
+        let group_file = "\
+root:x:0:
+wheel:x:10:alice,bob
+sudo:x:27:alice
+users:x:100:charlie
+";
+        assert_eq!(
+            parse_admin_groups_for_user(group_file, "alice"),
+            vec!["wheel".to_string(), "sudo".to_string()]
+        );
+        assert_eq!(
+            parse_admin_groups_for_user(group_file, "bob"),
+            vec!["wheel".to_string()]
+        );
+        assert!(parse_admin_groups_for_user(group_file, "charlie").is_empty());
+    }
+
+    #[test]
+    fn classifies_linux_install_scope() {
+        assert_eq!(
+            classify_linux_install_scope(Path::new("/usr/bin/curb-app"), Some(Path::new("/home/alice"))),
+            InstallScope::AllUsers
+        );
+        assert_eq!(
+            classify_linux_install_scope(
+                Path::new("/home/alice/.local/bin/curb-app"),
+                Some(Path::new("/home/alice"))
+            ),
+            InstallScope::PerUser
+        );
+        assert_eq!(
+            classify_linux_install_scope(
+                Path::new("/tmp/curb-dev/curb-app"),
+                Some(Path::new("/home/alice"))
+            ),
+            InstallScope::Portable
+        );
+    }
+}
+
+const LINUX_ADMIN_GROUPS: &[&str] = &["sudo", "wheel", "admin", "doas"];
+
+/// Returns which privileged admin groups (`sudo`, `wheel`, `admin`, `doas`) contain `username`
+/// according to an `/etc/group`-formatted file.
+pub fn parse_admin_groups_for_user(group_content: &str, username: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if username.is_empty() {
+        return found;
+    }
+    for line in group_content.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        let _pw = fields.next();
+        let _gid = fields.next();
+        let Some(members) = fields.next() else { continue };
+        if LINUX_ADMIN_GROUPS.contains(&name)
+            && members.split(',').any(|m| m.trim() == username)
+        {
+            found.push(name.to_string());
+        }
+    }
+    found
+}
+
+/// Classifies where the Curb binary is installed on Linux.
+pub fn classify_linux_install_scope(exe_path: &Path, home_dir: Option<&Path>) -> InstallScope {
+    if exe_path.starts_with("/usr") || exe_path.starts_with("/opt") {
+        InstallScope::AllUsers
+    } else if home_dir.is_some_and(|h| exe_path.starts_with(h)) {
+        InstallScope::PerUser
+    } else {
+        InstallScope::Portable
+    }
+}
+
+/// Inspects the Linux host environment for pre-flight warnings and `curb-cli verify`.
+pub fn inspect_linux_host_environment() -> HostEnvironment {
+    #[cfg(unix)]
+    let euid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let euid = 1000u32;
+
+    let invoking = resolve_invoking_user();
+    let group_content = fs::read_to_string("/etc/group").unwrap_or_default();
+
+    let (account_privilege, account_detail) = if euid == 0 {
+        if let Some(ref inv) = invoking {
+            if inv.uid != 0 && inv.username != "root" {
+                let groups = parse_admin_groups_for_user(&group_content, &inv.username);
+                if !groups.is_empty() {
+                    (
+                        AccountPrivilege::OsAdmin,
+                        format!(
+                            "User '{}' is in the {} group (can elevate via sudo/doas/pkexec).",
+                            inv.username,
+                            groups.join(", ")
+                        ),
+                    )
+                } else {
+                    (
+                        AccountPrivilege::StandardUser,
+                        format!(
+                            "Invoking user '{}' is a standard non-admin user (not in sudo/wheel/admin).",
+                            inv.username
+                        ),
+                    )
+                }
+            } else {
+                (
+                    AccountPrivilege::ElevatedAdmin,
+                    "Running directly as root (UID 0).".into(),
+                )
+            }
+        } else {
+            (
+                AccountPrivilege::ElevatedAdmin,
+                "Running directly as root (UID 0).".into(),
+            )
+        }
+    } else {
+        let username = fs::read_to_string("/etc/passwd")
+            .ok()
+            .and_then(|p| parse_passwd_by_uid(&p, euid))
+            .map(|u| u.username)
+            .or_else(|| invoking.as_ref().map(|u| u.username.clone()))
+            .unwrap_or_default();
+        let groups = parse_admin_groups_for_user(&group_content, &username);
+        if !groups.is_empty() {
+            (
+                AccountPrivilege::OsAdmin,
+                format!(
+                    "User '{}' is in the {} group (can elevate via sudo/doas/pkexec and bypass Curb).",
+                    username,
+                    groups.join(", ")
+                ),
+            )
+        } else if !username.is_empty() {
+            (
+                AccountPrivilege::StandardUser,
+                format!(
+                    "User '{username}' is a standard non-admin user (not in sudo/wheel/admin)."
+                ),
+            )
+        } else {
+            (
+                AccountPrivilege::Unknown,
+                "Could not determine current Linux user account.".into(),
+            )
+        }
+    };
+
+    let exe_path = std::env::current_exe().unwrap_or_default();
+    let home_dir = invoking
+        .as_ref()
+        .map(|u| u.home_dir.clone())
+        .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
+    let install_scope = classify_linux_install_scope(&exe_path, home_dir.as_deref());
+    let install_location = exe_path.display().to_string();
+
+    // Service installed & running (systemd or runit)
+    let is_systemd = Path::new("/run/systemd/system").is_dir();
+    let is_runit = Path::new("/run/runit").exists()
+        || (Path::new("/etc/runit").is_dir() && Path::new("/var/service").is_dir());
+
+    let (service_installed, service_running) = if is_systemd {
+        let installed = Path::new("/etc/systemd/system/curb.service").exists()
+            || Path::new("/usr/lib/systemd/system/curb.service").exists();
+        let running = Command::new("systemctl")
+            .args(["is-active", "--quiet", "curb.service"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || Path::new(LINUX_UNIX_SOCKET_PATH).exists();
+        (installed, running)
+    } else if is_runit {
+        let installed =
+            Path::new("/etc/sv/curb/run").exists() && Path::new("/var/service/curb").exists();
+        let running = Command::new("sv")
+            .args(["status", "curb"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .trim_start()
+                        .starts_with("run:")
+            })
+            .unwrap_or(false)
+            || Path::new(LINUX_UNIX_SOCKET_PATH).exists();
+        (installed, running)
+    } else {
+        (false, Path::new(LINUX_UNIX_SOCKET_PATH).exists())
+    };
+
+    // Firewall active (check nftables directly if root, otherwise fall back to service socket)
+    let firewall_active = if euid == 0 {
+        Command::new("nft")
+            .args(["list", "table", "inet", "curb"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        service_running && Path::new(LINUX_UNIX_SOCKET_PATH).exists()
+    };
+
+    // Data dir locked: /var/lib/curb exists, root-owned, not group/other writable
+    #[cfg(unix)]
+    let data_dir_locked = {
+        use std::os::unix::fs::MetadataExt;
+        let dir = Path::new(LINUX_SYSTEM_DATA_DIR);
+        fs::metadata(dir)
+            .map(|m| m.is_dir() && m.uid() == 0 && (m.mode() & 0o022) == 0)
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let data_dir_locked = false;
+
+    let autostart_configured = home_dir
+        .as_ref()
+        .map(|h| h.join(".config/autostart/curb.desktop").exists())
+        .unwrap_or(false);
+
+    HostEnvironment {
+        account_privilege,
+        account_detail,
+        install_scope,
+        install_location,
+        service_installed,
+        service_running,
+        firewall_active,
+        data_dir_locked,
+        autostart_configured,
     }
 }

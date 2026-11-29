@@ -54,5 +54,13 @@ fi
 /usr/bin/curb-cli upgrade || true
 
 echo "Curb installed successfully!"
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  if id -nG "${SUDO_USER}" 2>/dev/null | grep -Eq '\b(sudo|wheel|admin|doas)\b'; then
+    echo ""
+    echo "Note: '${SUDO_USER}' is an administrator account (member of sudo/wheel)."
+    echo "For tamper-resistant Full Protection, use a separate Standard (non-admin) Linux account for daily use."
+  fi
+fi
 echo "Launch 'Curb' from your application menu (or run 'curb-app'),"
 echo "or enable Full Protection from the terminal with: sudo curb-cli install"
+echo "Verify your setup anytime with: curb-cli verify"

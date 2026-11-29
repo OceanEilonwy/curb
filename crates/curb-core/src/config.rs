@@ -193,6 +193,72 @@ impl ExecutableMatcher {
         )
     }
 
+    /// Returns `true` when this matcher verifies executables by SHA-256 hash.
+    pub fn is_hash(&self) -> bool {
+        matches!(
+            self,
+            Self::Hash { .. }
+                | Self::SteamGame {
+                    verification: VerificationMethod::Hash { .. },
+                    ..
+                }
+        )
+    }
+
+    /// Returns `true` when this is a hash-based rule whose on-disk binary at the
+    /// same known path (or Steam install directory + filename) has a *different*
+    /// SHA-256 hash — indicating the app was updated (or replaced in place).
+    pub fn matches_updated_path(&self, exe_path: Option<&str>, binary: &BinaryIdentity) -> bool {
+        if !self.is_hash() || binary.path.is_empty() || self.matches(binary) {
+            return false;
+        }
+        let actual_norm = binary.path.replace('\\', "/").to_ascii_lowercase();
+        if let Some(expected) = exe_path {
+            if !expected.is_empty() {
+                let exp_norm = expected.replace('\\', "/").to_ascii_lowercase();
+                if actual_norm == exp_norm {
+                    return true;
+                }
+            }
+        }
+        if let Self::SteamGame {
+            install_dir,
+            verification: VerificationMethod::Hash { filename_hint, .. },
+            ..
+        } = self
+        {
+            let mut dir_norm = install_dir.replace('\\', "/").to_ascii_lowercase();
+            if !dir_norm.ends_with('/') {
+                dir_norm.push('/');
+            }
+            if actual_norm.starts_with(&dir_norm)
+                && (filename_hint.is_empty()
+                    || binary.filename.eq_ignore_ascii_case(filename_hint))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Updates the stored SHA-256 digest when an admin re-approves an updated binary.
+    pub fn update_hash(&mut self, new_sha256: String) -> bool {
+        match self {
+            Self::Hash { sha256, .. } => {
+                *sha256 = new_sha256;
+                true
+            }
+            Self::SteamGame {
+                verification: VerificationMethod::Hash { sha256, .. },
+                ..
+            } => {
+                *sha256 = new_sha256;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluates whether a verified binary matches this rule.
     pub fn matches(&self, binary: &BinaryIdentity) -> bool {
         match self {

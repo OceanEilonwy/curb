@@ -7,6 +7,8 @@ export struct RuleItem {
     avatar-color: color,
     enabled: bool,
     signed: bool,
+    is-hash: bool,
+    needs-reapproval: bool,
     is-steam-game: bool,
     allow-helpers: bool,
     allow-tcp: bool,
@@ -99,4 +101,12 @@ export struct RemoteDeviceItem {
 export struct RemoteAdminItem {
     id: string,
     name: string,
+}
+
+export struct HealthCheckItem {
+    label: string,
+    // 0 = pass, 1 = warn, 2 = fail
+    severity: int,
+    detail: string,
+    remediation: string,
 }

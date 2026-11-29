@@ -61,7 +61,7 @@ impl CurbServiceManager for WindowsServiceManager {
 
         if !reset {
             if let Some(src_dir) = migrate_from {
-                for filename in ["config.json", "auth.json"] {
+                for filename in ["curb.db", "curb.db-wal", "curb.db-shm", "config.json", "auth.json"] {
                     let src = src_dir.join(filename);
                     let dst = data_dir.join(filename);
                     if src.exists() && !dst.exists() {
@@ -224,6 +224,23 @@ pub fn uninstall_service() -> Result<(), String> {
     service
         .delete()
         .map_err(|e| format!("DeleteService failed: {e}"))
+}
+
+/// Queries SCM for whether `CurbService` is registered and currently running.
+/// Works from both standard user and administrator sessions.
+pub fn query_service_installed_and_running() -> (bool, bool) {
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return (false, false);
+    };
+    let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) else {
+        return (false, false);
+    };
+    let running = service
+        .query_status()
+        .map(|st| st.current_state == ServiceState::Running)
+        .unwrap_or(false);
+    (true, running)
 }
 
 fn stop_and_wait(service: &Service, timeout: Duration) -> Result<(), String> {

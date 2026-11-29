@@ -1,15 +1,18 @@
-; Curb Per-User Windows NSIS Installer (zero UAC to install)
+; Curb Windows NSIS Installer (All Users default with optional Per-User mode)
 ; Builds a lightweight single-file setup executable bundling curb-app.exe,
 ; curb-service.exe, and curb-cli.exe without any WebView2 bootstrapper.
 
 Unicode True
-RequestExecutionLevel user
+RequestExecutionLevel highest
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+!include "x64.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.4.16"
+  !define PRODUCT_VERSION "0.4.17"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\..\..\target\release"
@@ -24,8 +27,7 @@ SetCompressor /SOLID lzma
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\Curb"
-InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
+InstallDir "$PROGRAMFILES64\Curb"
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
 
@@ -36,6 +38,7 @@ ShowUninstDetails nevershow
 !define MUI_FINISHPAGE_RUN_TEXT "Launch Curb"
 
 !insertmacro MUI_PAGE_WELCOME
+Page custom InstallScopePageCreate InstallScopePageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -47,9 +50,142 @@ ShowUninstDetails nevershow
 !insertmacro MUI_LANGUAGE "English"
 
 Var ResetConfig
+Var InstallAllUsers
+Var IsAdminUser
+Var ScopeDialog
+Var RadioAllUsers
+Var RadioPerUser
+Var PerUserWarningLabel
+Var AdminHintLabel
 
 Function .onInit
   StrCpy $ResetConfig "0"
+  StrCpy $InstallAllUsers "1"
+
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    StrCpy $IsAdminUser "1"
+    SetShellVarContext all
+    ${If} ${RunningX64}
+      SetRegView 64
+      StrCpy $INSTDIR "$PROGRAMFILES64\Curb"
+    ${Else}
+      StrCpy $INSTDIR "$PROGRAMFILES\Curb"
+    ${EndIf}
+    ReadRegStr $1 HKLM "${UNINST_KEY}" "InstallLocation"
+    ${If} $1 != ""
+      StrCpy $INSTDIR $1
+    ${EndIf}
+  ${Else}
+    StrCpy $IsAdminUser "0"
+    SetShellVarContext current
+    ${If} ${RunningX64}
+      StrCpy $INSTDIR "$PROGRAMFILES64\Curb"
+    ${Else}
+      StrCpy $INSTDIR "$PROGRAMFILES\Curb"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function InstallScopePageCreate
+  !insertmacro MUI_HEADER_TEXT "Choose Install Scope" "Select whether to install Curb for all users (recommended) or just this account."
+
+  nsDialogs::Create 1018
+  Pop $ScopeDialog
+  ${If} $ScopeDialog == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateRadioButton} 0 0 100% 14u "Install for all users (Recommended)"
+  Pop $RadioAllUsers
+  ${NSD_AddStyle} $RadioAllUsers ${WS_GROUP}
+  ${NSD_OnClick} $RadioAllUsers OnScopeRadioClick
+
+  ${NSD_CreateLabel} 14u 16u 95% 24u "Installs to Program Files so an administrator can install Curb once and protect any Standard (non-admin) user account on this PC."
+  Pop $0
+
+  ${NSD_CreateRadioButton} 0 46u 100% 14u "Install just for me (Per-User — no admin required)"
+  Pop $RadioPerUser
+  ${NSD_OnClick} $RadioPerUser OnScopeRadioClick
+
+  ${NSD_CreateLabel} 14u 62u 95% 18u "Installs only into this account's %LOCALAPPDATA%\Curb folder."
+  Pop $0
+
+  ; Warning/instructions box shown when Per-User is selected
+  ${NSD_CreateLabel} 0 84u 100% 56u "IMPORTANT — Per-User Install Instructions:$\r$\n1. For tamper-resistant Full Protection, run this installer inside the Standard (non-admin) account you want protected, then approve one admin UAC prompt in Curb.$\r$\n2. Installing per-user from an Administrator account will NOT put Curb in other users' Start Menu or tray.$\r$\n3. Standard Mode (No Admin) is a voluntary browser proxy only and cannot block games."
+  Pop $PerUserWarningLabel
+  SetCtlColors $PerUserWarningLabel 0x8A4B00 transparent
+
+  ; Hint shown when a non-admin keeps All Users selected
+  ${NSD_CreateLabel} 0 84u 100% 34u "Note: You are currently on a Standard (non-admin) account. Clicking Next with All Users selected will prompt Windows for an Administrator password to continue."
+  Pop $AdminHintLabel
+  SetCtlColors $AdminHintLabel 0x1F5A96 transparent
+
+  ${If} $InstallAllUsers == "1"
+    ${NSD_Check} $RadioAllUsers
+  ${Else}
+    ${NSD_Check} $RadioPerUser
+  ${EndIf}
+
+  Call UpdateScopeUi
+  nsDialogs::Show
+FunctionEnd
+
+Function OnScopeRadioClick
+  ${NSD_GetState} $RadioAllUsers $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $InstallAllUsers "1"
+  ${Else}
+    StrCpy $InstallAllUsers "0"
+  ${EndIf}
+  Call UpdateScopeUi
+FunctionEnd
+
+Function UpdateScopeUi
+  ${If} $InstallAllUsers == "1"
+    ShowWindow $PerUserWarningLabel ${SW_HIDE}
+    ${If} $IsAdminUser == "0"
+      ShowWindow $AdminHintLabel ${SW_SHOW}
+    ${Else}
+      ShowWindow $AdminHintLabel ${SW_HIDE}
+    ${EndIf}
+  ${Else}
+    ShowWindow $AdminHintLabel ${SW_HIDE}
+    ShowWindow $PerUserWarningLabel ${SW_SHOW}
+  ${EndIf}
+FunctionEnd
+
+Function InstallScopePageLeave
+  ${If} $InstallAllUsers == "1"
+    ${If} $IsAdminUser == "0"
+      ; Re-launch installer elevated for All Users installation
+      ExecShell "runas" "$EXEPATH" ""
+      ${If} ${Errors}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "Administrator approval is required for an All Users installation. Either approve the Windows UAC prompt or choose 'Install just for me (Per-User)'."
+        Abort
+      ${EndIf}
+      Quit
+    ${EndIf}
+    SetShellVarContext all
+    ${If} ${RunningX64}
+      SetRegView 64
+      StrCpy $INSTDIR "$PROGRAMFILES64\Curb"
+    ${Else}
+      StrCpy $INSTDIR "$PROGRAMFILES\Curb"
+    ${EndIf}
+    ReadRegStr $1 HKLM "${UNINST_KEY}" "InstallLocation"
+    ${If} $1 != ""
+      StrCpy $INSTDIR $1
+    ${EndIf}
+  ${Else}
+    SetShellVarContext current
+    StrCpy $INSTDIR "$LOCALAPPDATA\Curb"
+    ReadRegStr $1 HKCU "${UNINST_KEY}" "InstallLocation"
+    ${If} $1 != ""
+      StrCpy $INSTDIR $1
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 Section "Curb (required)" SecMain
@@ -72,20 +208,36 @@ Section "Curb (required)" SecMain
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Start Menu shortcut
+  ; Start Menu shortcut (all users or current user based on SetShellVarContext)
   CreateDirectory "$SMPROGRAMS\Curb"
   CreateShortcut "$SMPROGRAMS\Curb\Curb.lnk" "$INSTDIR\curb-app.exe" "" "$INSTDIR\curb-app.exe" 0
 
-  ; Per-user Add/Remove Programs registration
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\curb-app.exe"
-  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
-  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
-  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${If} $InstallAllUsers == "1"
+    ; Machine-wide Add/Remove Programs registration + login tray autostart for all users
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+    WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\curb-app.exe"
+    WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKLM "${UNINST_KEY}" "InstallScope" "all_users"
+    WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    WriteRegStr HKLM "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+    WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
+    WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Curb" '"$INSTDIR\curb-app.exe"'
+  ${Else}
+    ; Per-user Add/Remove Programs registration
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+    WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\curb-app.exe"
+    WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "${UNINST_KEY}" "InstallScope" "per_user"
+    WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+    WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+    WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${EndIf}
 SectionEnd
 
 Section /o "Reset existing configuration" SecReset
@@ -111,20 +263,39 @@ Section -PostInstall
     StrCpy $0 "C:\ProgramData"
 
   IfFileExists "$0\Curb\bin\curb-service.exe" 0 CheckOrphanReset
-    StrCmp $ResetConfig "1" 0 UpgradeKeepConfig
-      ExecShellWait "runas" "$INSTDIR\resources\curb-cli.exe" 'install --reset --service-bin "$INSTDIR\resources\curb-service.exe"' SW_HIDE
-      Goto DoneService
-    UpgradeKeepConfig:
-      ExecShellWait "runas" "$INSTDIR\resources\curb-cli.exe" 'upgrade --service-bin "$INSTDIR\resources\curb-service.exe"' SW_HIDE
-      Goto DoneService
+    ${If} $ResetConfig == "1"
+      ${If} $IsAdminUser == "1"
+        nsExec::ExecToStack '"$INSTDIR\resources\curb-cli.exe" install --reset --service-bin "$INSTDIR\resources\curb-service.exe"'
+        Pop $1
+        Pop $2
+      ${Else}
+        ExecShellWait "runas" "$INSTDIR\resources\curb-cli.exe" 'install --reset --service-bin "$INSTDIR\resources\curb-service.exe"' SW_HIDE
+      ${EndIf}
+    ${Else}
+      ${If} $IsAdminUser == "1"
+        nsExec::ExecToStack '"$INSTDIR\resources\curb-cli.exe" upgrade --service-bin "$INSTDIR\resources\curb-service.exe"'
+        Pop $1
+        Pop $2
+      ${Else}
+        ExecShellWait "runas" "$INSTDIR\resources\curb-cli.exe" 'upgrade --service-bin "$INSTDIR\resources\curb-service.exe"' SW_HIDE
+      ${EndIf}
+    ${EndIf}
+    Goto DoneService
 
   CheckOrphanReset:
-    StrCmp $ResetConfig "1" 0 DoneService
+    ${If} $ResetConfig == "1"
       IfFileExists "$0\Curb\config.json" DoReset 0
       IfFileExists "$0\Curb\auth.json" DoReset 0
       IfFileExists "$0\Curb\dns_backup.json" DoReset DoneService
-    DoReset:
-      ExecShellWait "runas" "$INSTDIR\resources\curb-cli.exe" "reset" SW_HIDE
+      DoReset:
+        ${If} $IsAdminUser == "1"
+          nsExec::ExecToStack '"$INSTDIR\resources\curb-cli.exe" reset'
+          Pop $1
+          Pop $2
+        ${Else}
+          ExecShellWait "runas" "$INSTDIR\resources\curb-cli.exe" "reset" SW_HIDE
+        ${EndIf}
+    ${EndIf}
 
   DoneService:
 SectionEnd
@@ -133,6 +304,20 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Install the Curb desktop app and background protection service."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecReset} "Clear saved rules, admin password, and DNS backups from previous Curb versions for a clean start."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Function un.onInit
+  ${If} ${RunningX64}
+    SetRegView 64
+  ${EndIf}
+  ReadRegStr $0 HKLM "${UNINST_KEY}" "InstallScope"
+  ${If} $0 == "all_users"
+    StrCpy $InstallAllUsers "1"
+    SetShellVarContext all
+  ${Else}
+    StrCpy $InstallAllUsers "0"
+    SetShellVarContext current
+  ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
   ; Ensure curb-app.exe is not running
@@ -154,7 +339,15 @@ Section "Uninstall"
   StrCmp $0 "" 0 +2
     StrCpy $0 "C:\ProgramData"
   IfFileExists "$0\Curb\bin\curb-cli.exe" 0 SkipServiceCleanup
-    ExecShellWait "runas" "$0\Curb\bin\curb-cli.exe" "uninstall" SW_HIDE
+    UserInfo::GetAccountType
+    Pop $1
+    ${If} $1 == "Admin"
+      nsExec::ExecToStack '"$0\Curb\bin\curb-cli.exe" uninstall'
+      Pop $2
+      Pop $3
+    ${Else}
+      ExecShellWait "runas" "$0\Curb\bin\curb-cli.exe" "uninstall" SW_HIDE
+    ${EndIf}
   SkipServiceCleanup:
 
   ; 3. Remove NSIS-installed files, shortcuts, and Add/Remove Programs registration
@@ -169,6 +362,11 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Curb\Curb.lnk"
   RMDir "$SMPROGRAMS\Curb"
 
-  DeleteRegKey HKCU "${UNINST_KEY}"
+  ${If} $InstallAllUsers == "1"
+    DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Curb"
+    DeleteRegKey HKLM "${UNINST_KEY}"
+  ${Else}
+    DeleteRegKey HKCU "${UNINST_KEY}"
+  ${EndIf}
   RMDir "$INSTDIR"
 SectionEnd

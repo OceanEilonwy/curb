@@ -16,7 +16,9 @@ pub mod scm;
 pub mod verify;
 
 #[cfg(windows)]
-pub use desktop::{cleanup_user_desktop_config, WindowsDesktopIntegration};
+pub use desktop::{
+    cleanup_user_desktop_config, inspect_windows_host_environment, WindowsDesktopIntegration,
+};
 #[cfg(windows)]
 pub use dns::{restore_adapter_dns_clean, WindowsDnsManager};
 #[cfg(windows)]

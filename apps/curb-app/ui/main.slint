@@ -7,6 +7,7 @@ import "../fonts/JetBrainsMono-Regular.ttf";
 import { Theme } from "theme.slint";
 import {
     BlockedEventItem,
+    HealthCheckItem,
     RemoteAdminItem,
     RemoteDeviceItem,
     RuleItem,
@@ -28,7 +29,7 @@ import { SettingsView } from "settings_view.slint";
 import { AllowAppSheet } from "allow_app_sheet.slint";
 import { PromptModal, ToastBanner, UnlockModal } from "modals.slint";
 
-export { Theme, RuleItem, BlockedEventItem, RunningAppItem, SteamGameItem, RemoteDeviceItem, RemoteAdminItem }
+export { Theme, RuleItem, BlockedEventItem, RunningAppItem, SteamGameItem, RemoteDeviceItem, RemoteAdminItem, HealthCheckItem }
 
 export component CurbTray inherits SystemTrayIcon {
     icon: @image-url("../icons/32x32.png");
@@ -93,6 +94,10 @@ export component MainWindow inherits Window {
     in-out property <string> setup-confirm: "";
     in property <bool> setup-busy: false;
     in property <string> setup-error: "";
+    in property <int> setup-preflight-severity: 0;
+    in property <string> setup-preflight-title: "";
+    in property <string> setup-preflight-message: "";
+    in property <bool> setup-preflight-requires-continue: false;
 
     // Allowed tab properties
     in property <image> steam-icon;
@@ -130,6 +135,9 @@ export component MainWindow inherits Window {
     in-out property <bool> pw-show: false;
     in property <bool> pw-busy: false;
     in property <string> pw-error: "";
+    in property <int> health-overall: 0;
+    in property <string> health-mode-label: "";
+    in property <[HealthCheckItem]> health-items: [];
 
     // AllowAppSheet properties
     in-out property <int> picker-tab: 0;
@@ -219,11 +227,13 @@ export component MainWindow inherits Window {
     callback retry-relay-connection();
 
     // Setup callbacks
+    callback setup-mode-changed(bool);
     callback setup-full();
     callback setup-standard(string, string);
     callback setup-create-remote-invite();
     callback setup-local-admin(string, string);
     callback setup-finish-admin();
+    callback refresh-install-health();
 
     // Allowed callbacks
     callback toggle-steam-expand();
@@ -242,6 +252,7 @@ export component MainWindow inherits Window {
     callback open-add-domain(string);
     callback remove-rule-domain(string, int);
     callback delete-rule(string);
+    callback reapprove-rule(string);
     callback toggle-global-playtime-limits();
     callback reset-all-playtime-limits();
     callback toggle-rule-playtime(string);
@@ -371,6 +382,11 @@ export component MainWindow inherits Window {
                 confirm-password <=> root.setup-confirm;
                 busy: root.setup-busy;
                 error-text: root.setup-error;
+                preflight-severity: root.setup-preflight-severity;
+                preflight-title: root.setup-preflight-title;
+                preflight-message: root.setup-preflight-message;
+                preflight-requires-continue: root.setup-preflight-requires-continue;
+                mode-choice-changed(is-full) => { root.setup-mode-changed(is-full); }
                 submit-full => { root.setup-full(); }
                 submit-standard(p, c) => { root.setup-standard(p, c); }
                 create-remote-invite => { root.setup-create-remote-invite(); }
@@ -953,6 +969,7 @@ export component MainWindow inherits Window {
                     open-add-domain(id) => { root.open-add-domain(id); }
                     remove-rule-domain(id, idx) => { root.remove-rule-domain(id, idx); }
                     delete-rule(id) => { root.delete-rule(id); }
+                    reapprove-rule(id) => { root.reapprove-rule(id); }
                     toggle-rule-playtime(id) => { root.toggle-rule-playtime(id); }
                     set-rule-playtime-mode(id, m) => { root.set-rule-playtime-mode(id, m); }
                     set-rule-playtime-daily(id, h) => { root.set-rule-playtime-daily(id, h); }
@@ -999,7 +1016,11 @@ export component MainWindow inherits Window {
                     relay-status: root.relay-status;
                     relay-error: root.relay-error;
                     encrypted-backup-enabled: root.encrypted-backup-enabled;
+                    health-overall: root.health-overall;
+                    health-mode-label: root.health-mode-label;
+                    health-items: root.health-items;
 
+                    refresh-install-health => { root.refresh-install-health(); }
                     require-unlock => { root.open-unlock(); }
                     upgrade-to-full => { root.upgrade-to-full(); }
                     uninstall-service => { root.uninstall-service(); }

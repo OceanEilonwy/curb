@@ -132,12 +132,12 @@ mod imp {
 
             if !reset {
                 if let Some(src_dir) = migrate_from {
-                    for filename in ["config.json", "auth.json"] {
+                    for filename in ["curb.db", "curb.db-wal", "curb.db-shm", "config.json", "auth.json"] {
                         let src = src_dir.join(filename);
                         let dst = data_dir.join(filename);
                         if src.exists() && !dst.exists() {
                             let _ = fs::copy(&src, &dst);
-                            if filename == "auth.json" {
+                            if filename == "auth.json" || filename.starts_with("curb.db") {
                                 let _ =
                                     fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
                             }

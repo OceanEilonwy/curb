@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::BaselinePolicy;
+use crate::install_check::HostEnvironment;
 use crate::ipc::{BlockedEvent, RunningAppInfo};
 use crate::presets::{DefaultPresetHost, PresetHost};
 use crate::verify::{inspect_binary, peek_binary, BinaryIdentity};
@@ -140,6 +141,12 @@ pub trait DesktopIntegration: Send + Sync {
     /// Returns `None` if no native icon is found so the UI can fall back to an avatar badge.
     fn resolve_app_icon(&self, _req: &AppIconRequest<'_>) -> Option<AppIcon> {
         None
+    }
+
+    /// Inspects the local OS account privilege posture, install scope, service status,
+    /// firewall enforcement, data-directory lock, and login autostart state.
+    fn inspect_host_environment(&self) -> HostEnvironment {
+        HostEnvironment::default()
     }
 }
 

@@ -156,6 +156,7 @@ impl DemoState {
                         is_steam_community: false,
                     },
                 ],
+                reapproval_needed_rule_ids: Vec::new(),
             },
             running_apps: vec![
                 RunningAppInfo {
@@ -1078,6 +1079,26 @@ impl CurbBackend {
         }
         match self
             .dispatch_request(IpcRequest::DeleteRule { token, id })
+            .await?
+        {
+            IpcResponse::Snapshot { data } => Ok(data),
+            IpcResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from Curb".into()),
+        }
+    }
+
+    pub async fn reapprove_rule(
+        &self,
+        token: String,
+        rule_id: Uuid,
+    ) -> Result<ServiceSnapshot, String> {
+        if let Some(demo) = &self.demo {
+            let mut g = demo.lock().unwrap();
+            g.snapshot.reapproval_needed_rule_ids.retain(|id| *id != rule_id);
+            return Ok(g.snapshot.clone());
+        }
+        match self
+            .dispatch_request(IpcRequest::ReapproveRule { token, rule_id })
             .await?
         {
             IpcResponse::Snapshot { data } => Ok(data),

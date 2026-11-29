@@ -3,8 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use curb_core::adaptors::DnsManager;
-use curb_core::cleanup::AdapterDnsBackup;
-use curb_core::store::{dns_backup_path, read_json};
+use curb_core::store::load_dns_backup;
 
 /// Windows Adapter DNS cleanup adaptor.
 #[derive(Debug, Default, Clone, Copy)]
@@ -25,9 +24,7 @@ impl DnsManager for WindowsDnsManager {
 /// automatic DHCP DNS.
 pub fn restore_adapter_dns_clean(data_dir: &Path) -> Result<(), String> {
     let mut script = String::new();
-    let backup_file = dns_backup_path(data_dir);
-    if backup_file.exists() {
-        if let Ok(backups) = read_json::<Vec<AdapterDnsBackup>>(&backup_file) {
+    if let Ok(Some(backups)) = load_dns_backup(data_dir) {
             for adapter in backups {
                 script.push_str(&format!(
                     "Set-DnsClientServerAddress -InterfaceIndex {} -ResetServerAddresses -ErrorAction SilentlyContinue\n",
@@ -78,7 +75,6 @@ pub fn restore_adapter_dns_clean(data_dir: &Path) -> Result<(), String> {
                     }
                 }
             }
-        }
     }
 
     script.push_str(

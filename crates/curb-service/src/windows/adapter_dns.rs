@@ -4,7 +4,7 @@ use std::process::Command;
 
 use curb_core::cleanup::AdapterDnsBackup;
 use curb_windows::restore_adapter_dns_clean;
-use curb_core::store::{dns_backup_path, read_json, write_json_atomic};
+use curb_core::store::{load_dns_backup, save_dns_backup};
 use tracing::info;
 
 /// Snapshots current adapter DNS settings (if not already backed up), points
@@ -16,14 +16,14 @@ pub fn enable_local_dns_redirect(
     data_dir: &Path,
     include_ipv6: bool,
 ) -> Result<Vec<SocketAddr>, String> {
-    let backup_file = dns_backup_path(data_dir);
     let snapshot = capture_adapter_dns_snapshot().unwrap_or_default();
-    let backups = if !backup_file.exists() {
-        write_json_atomic(&backup_file, &snapshot).map_err(|e| e.to_string())?;
+    let existing_opt = load_dns_backup(data_dir).ok().flatten();
+    let backups = if existing_opt.is_none() {
+        save_dns_backup(data_dir, &snapshot).map_err(|e| e.to_string())?;
         info!("Backed up DNS settings for {} adapters", snapshot.len());
         snapshot
     } else {
-        let mut existing = read_json::<Vec<AdapterDnsBackup>>(&backup_file).unwrap_or_default();
+        let mut existing = existing_opt.unwrap_or_default();
         let mut added = 0usize;
         let mut refreshed = 0usize;
         for item in snapshot {
@@ -66,11 +66,11 @@ pub fn enable_local_dns_redirect(
             }
         }
         if refreshed > 0 {
-            let _ = write_json_atomic(&backup_file, &existing);
+            let _ = save_dns_backup(data_dir, &existing);
             info!("Refreshed DNS backup for {refreshed} adapter(s) whose DNS changed");
         }
         if added > 0 {
-            let _ = write_json_atomic(&backup_file, &existing);
+            let _ = save_dns_backup(data_dir, &existing);
             info!("Added {added} newly active adapter(s) to DNS backup");
         }
         existing

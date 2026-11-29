@@ -30,6 +30,23 @@ impl PeerIdentity {
         Self { secret, public }
     }
 
+    /// Reconstructs an identity from a 64-character hex secret key.
+    pub fn from_secret_hex(secret_hex: &str) -> Result<Self> {
+        let bytes = hex::decode(secret_hex.trim())
+            .map_err(|e| P2pError::Crypto(format!("Invalid identity hex: {e}")))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| P2pError::Crypto("Identity secret must be 32 bytes".into()))?;
+        let secret = StaticSecret::from(arr);
+        let public = PublicKey::from(&secret);
+        Ok(Self { secret, public })
+    }
+
+    /// Exports the 32-byte secret key as a 64-character lowercase hex string.
+    pub fn to_secret_hex(&self) -> String {
+        hex::encode(self.secret.to_bytes())
+    }
+
     /// Loads an existing identity from `path`, or generates and persists a new one.
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {

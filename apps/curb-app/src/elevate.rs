@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use curb_core::adaptors::{AppIcon, AppIconRequest, DesktopIntegration, ServiceAdaptors};
+use curb_core::install_check::HostEnvironment;
 
 fn desktop_adaptor() -> Option<Box<dyn DesktopIntegration>> {
     #[cfg(windows)]
@@ -99,4 +100,12 @@ pub fn exe_path_prompt() -> (&'static str, &'static str) {
 /// (Windows Task Manager PE icons, Linux KDE/GNOME `.desktop` + XDG Icon Theme).
 pub fn resolve_app_icon(req: &AppIconRequest<'_>) -> Option<AppIcon> {
     desktop_adaptor().and_then(|a| a.resolve_app_icon(req))
+}
+
+/// Inspects the host OS account privilege posture, install scope, service status,
+/// firewall state, data-directory ACL lock, and login autostart configuration.
+pub fn inspect_host_environment() -> HostEnvironment {
+    desktop_adaptor()
+        .map(|a| a.inspect_host_environment())
+        .unwrap_or_default()
 }

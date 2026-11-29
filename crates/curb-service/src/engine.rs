@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,17 +7,16 @@ use std::sync::{Arc, Mutex};
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use curb_core::auth::{hash_password, verify_password, AuthRecord, SessionManager};
 use curb_core::config::{Config, ExecutableMatcher, NetworkPolicy};
-use curb_core::dns::{domain_matches_any, DnsCache};
+use curb_core::db::{AsyncDbWriter, CurbDb, ExternalDbWatcher, MAX_OBSERVED_DOMAINS_PER_RULE};
+use curb_core::dns::{domain_matches_any, normalize_domain, DnsCache};
 use curb_core::ipc::{
     record_grouped_blocked_event, BlockedEvent, IpcRequest, IpcResponse, ServiceSnapshot,
     MAX_BLOCKED_HISTORY,
 };
 use curb_core::playtime::{PlaytimeChipState, PlaytimeRuleStatus, UsageLedger};
 use curb_core::presets::{DefaultPresetHost, EffectiveRule, PresetHost, PresetRegistry};
-use curb_core::store::{
-    load_auth, load_config, load_pending_invites, load_sync_config, load_usage, peer_identity_path,
-    save_auth, save_config, save_pending_invites, save_sync_config, save_usage,
-};
+#[cfg(test)]
+use curb_core::store::save_auth;
 use curb_core::sync::{
     generate_invite_code, normalize_invite_code, InviteKind, InviteToken, PendingInviteRecord,
     RelayConnectionState, RemoteStatus, RemoteSyncConfig, DEFAULT_RELAY_URL,
@@ -39,15 +38,34 @@ pub fn default_preset_registry() -> Arc<PresetRegistry> {
 /// used to keep Wi-Fi / Ethernet adapters from showing "No Internet" or "Limited".
 pub use curb_core::dns::NCSI_DOMAINS;
 
+/// Detailed outcome of evaluating a running process against Curb's active rules.
+#[derive(Debug, Clone)]
+pub struct ProcessMatch {
+    pub rule_id: Option<Uuid>,
+    pub rule_label: String,
+    pub network: NetworkPolicy,
+    pub subprocesses: curb_core::config::SubprocessPolicy,
+    /// True when matched directly (or via helper) by an enabled hash-verified rule
+    /// whose binary SHA-256 matches the approved hash. Domains contacted by this
+    /// process are recorded so future app updates keep working seamlessly.
+    pub is_hash_exact: bool,
+    /// True when a hash-verified rule's binary at the same path has a *different*
+    /// SHA-256 (app updated). Network access is restricted to previously observed
+    /// domains; attempting any new destination flags the rule for re-approval.
+    pub updated_hash_fallback: bool,
+}
+
 /// Represents an allowed running process currently tracked by `curb-service`.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct TrackedProcess {
     pub pid: u32,
     pub identity: BinaryIdentity,
+    pub rule_id: Option<Uuid>,
     pub rule_label: String,
     pub network: NetworkPolicy,
     pub allow_subprocesses: curb_core::config::SubprocessPolicy,
+    pub is_hash_exact: bool,
     pub dynamic_filter_ids: Vec<u64>,
 }
 
@@ -72,6 +90,12 @@ pub struct EngineState {
     pub pending_invites: HashMap<String, PendingInviteRecord>,
     pub relay_state: RelayConnectionState,
     pub relay_error: Option<String>,
+    /// Domains observed while each hash-verified rule was enabled (persisted in SQLite,
+    /// never exposed in `ServiceSnapshot` to preserve user privacy).
+    pub observed_domains: HashMap<Uuid, HashSet<String>>,
+    /// Hash-verified rules whose binary updated on disk and attempted connections
+    /// outside `observed_domains`. Maps `rule_id -> newly observed sha256`.
+    pub pending_reapproval: HashMap<Uuid, String>,
 }
 
 impl EngineState {
@@ -89,26 +113,50 @@ impl EngineState {
         presets: Arc<PresetRegistry>,
         preset_host: Arc<dyn PresetHost>,
     ) -> curb_core::Result<Self> {
-        let config = load_config(&data_dir)?;
-        let auth = load_auth(&data_dir)?;
-        let usage_ledger = load_usage(&data_dir).unwrap_or_default();
-        let sync_config = load_sync_config(&data_dir)
-            .unwrap_or_else(|_| RemoteSyncConfig::new_default("This PC"));
-        let peer_identity = PeerIdentity::load_or_create(&peer_identity_path(&data_dir))
-            .unwrap_or_else(|_| PeerIdentity::generate());
+        let db = CurbDb::open(&data_dir)?;
+        let config = db.load_config()?;
+        let auth = db.load_auth()?;
+        let usage_ledger = db.load_usage().unwrap_or_default();
+        let sync_config = match db.load_sync_config()? {
+            Some(cfg) => cfg,
+            None => {
+                let default_name = std::env::var("COMPUTERNAME")
+                    .or_else(|_| std::env::var("HOSTNAME"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "This PC".into());
+                let cfg = RemoteSyncConfig::new_default(default_name);
+                let _ = db.save_sync_config(&cfg);
+                cfg
+            }
+        };
+        let peer_identity = match db
+            .load_peer_identity_secret()
+            .ok()
+            .flatten()
+            .and_then(|hex| PeerIdentity::from_secret_hex(&hex).ok())
+        {
+            Some(id) => id,
+            None => {
+                let id = PeerIdentity::generate();
+                let _ = db.save_peer_identity_secret(&id.to_secret_hex());
+                id
+            }
+        };
         let initial_relay_state = if sync_config.relay_url.trim().is_empty() {
             RelayConnectionState::Disabled
         } else {
             RelayConnectionState::Connecting
         };
         let now = Utc::now();
-        let pending_invites: HashMap<String, PendingInviteRecord> =
-            load_pending_invites(&data_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|inv| inv.expires_at > now)
-                .map(|inv| (normalize_invite_code(&inv.code), inv))
-                .collect();
+        let pending_invites: HashMap<String, PendingInviteRecord> = db
+            .load_pending_invites()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|inv| inv.expires_at > now)
+            .map(|inv| (normalize_invite_code(&inv.code), inv))
+            .collect();
+        let observed_domains = db.load_all_observed_domains().unwrap_or_default();
         let mut st = Self {
             data_dir,
             config,
@@ -129,6 +177,8 @@ impl EngineState {
             pending_invites,
             relay_state: initial_relay_state,
             relay_error: None,
+            observed_domains,
+            pending_reapproval: HashMap::new(),
         };
         st.refresh_playtime_statuses();
         Ok(st)
@@ -251,24 +301,94 @@ impl EngineState {
         out
     }
 
-    /// Evaluates whether a newly spawned process should be permitted on the network.
-    pub fn evaluate_process(
+    /// Evaluates whether a newly spawned process should be permitted on the network,
+    /// returning rich match metadata including hash-rule exact matches and
+    /// domain-pinned fallback matches for updated hash-verified apps.
+    pub fn evaluate_process_detailed(
         &self,
         parent_pid: Option<u32>,
         identity: &BinaryIdentity,
-    ) -> Option<(String, NetworkPolicy, curb_core::config::SubprocessPolicy)> {
+    ) -> Option<ProcessMatch> {
         if !self.config.mode.is_actively_enforcing(Utc::now()) {
-            return Some((
-                "Protection paused/disabled".into(),
-                NetworkPolicy::default(),
-                curb_core::config::SubprocessPolicy::AnyExceptRestricted,
-            ));
+            return Some(ProcessMatch {
+                rule_id: None,
+                rule_label: "Protection paused/disabled".into(),
+                network: NetworkPolicy::default(),
+                subprocesses: curb_core::config::SubprocessPolicy::AnyExceptRestricted,
+                is_hash_exact: false,
+                updated_hash_fallback: false,
+            });
         }
 
-        // 1. Direct match against active presets and user rules.
-        for rule in self.effective_rules() {
+        // 1a. Direct match against active preset rules.
+        for rule in self
+            .presets
+            .expand_all_rules(&self.config.presets, self.preset_host.target_os())
+        {
             if rule.matcher.matches(identity) {
-                return Some((rule.label, rule.network, rule.subprocesses));
+                return Some(ProcessMatch {
+                    rule_id: None,
+                    rule_label: rule.label,
+                    network: rule.network,
+                    subprocesses: rule.subprocesses,
+                    is_hash_exact: false,
+                    updated_hash_fallback: false,
+                });
+            }
+        }
+
+        // 1b. Direct exact match against active user rules.
+        for rule in &self.config.rules {
+            if !rule.enabled || self.is_rule_playtime_expired(rule.id) {
+                continue;
+            }
+            if rule.matcher.matches(identity) {
+                return Some(ProcessMatch {
+                    rule_id: Some(rule.id),
+                    rule_label: rule.name.clone(),
+                    network: rule.network.clone(),
+                    subprocesses: rule.subprocesses,
+                    is_hash_exact: rule.matcher.is_hash(),
+                    updated_hash_fallback: false,
+                });
+            }
+        }
+
+        // 1c. Updated hash-verified rule fallback: same executable path (or Steam
+        // install dir + filename) with a different SHA-256. Restrict network access
+        // strictly to previously observed domains; any new destination will be
+        // blocked and flag the rule for re-approval.
+        for rule in &self.config.rules {
+            if !rule.enabled || self.is_rule_playtime_expired(rule.id) {
+                continue;
+            }
+            if rule
+                .matcher
+                .matches_updated_path(rule.exe_path.as_deref(), identity)
+            {
+                let recorded: Vec<String> = self
+                    .observed_domains
+                    .get(&rule.id)
+                    .map(|set| {
+                        set.iter()
+                            .filter(|d| match &rule.network.dns_whitelist {
+                                Some(explicit) => domain_matches_any(d, explicit),
+                                None => true,
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut fallback_net = rule.network.clone();
+                fallback_net.dns_whitelist = Some(recorded);
+                return Some(ProcessMatch {
+                    rule_id: Some(rule.id),
+                    rule_label: rule.name.clone(),
+                    network: fallback_net,
+                    subprocesses: curb_core::config::SubprocessPolicy::Disabled,
+                    is_hash_exact: false,
+                    updated_hash_fallback: true,
+                });
             }
         }
 
@@ -279,11 +399,14 @@ impl EngineState {
                     .allow_subprocesses
                     .allows_child(&parent.identity, identity)
                 {
-                    return Some((
-                        format!("{} (helper)", parent.rule_label),
-                        parent.network.clone(),
-                        parent.allow_subprocesses,
-                    ));
+                    return Some(ProcessMatch {
+                        rule_id: parent.rule_id,
+                        rule_label: format!("{} (helper)", parent.rule_label),
+                        network: parent.network.clone(),
+                        subprocesses: parent.allow_subprocesses,
+                        is_hash_exact: parent.is_hash_exact,
+                        updated_hash_fallback: false,
+                    });
                 }
             }
         }
@@ -302,21 +425,27 @@ impl EngineState {
                     &rule.matcher
                 {
                     if path_is_within_dir(&identity.path, install_dir) {
-                        return Some((
-                            format!("{} (helper)", rule.name),
-                            rule.network.clone(),
-                            rule.subprocesses,
-                        ));
+                        return Some(ProcessMatch {
+                            rule_id: Some(rule.id),
+                            rule_label: format!("{} (helper)", rule.name),
+                            network: rule.network.clone(),
+                            subprocesses: rule.subprocesses,
+                            is_hash_exact: rule.matcher.is_hash(),
+                            updated_hash_fallback: false,
+                        });
                     }
                 }
                 if let Some(rule_exe) = &rule.exe_path {
                     if let Some(rule_dir) = parent_dir_normalized(rule_exe) {
                         if path_is_within_normalized_dir(&identity.path, &rule_dir) {
-                            return Some((
-                                format!("{} (helper)", rule.name),
-                                rule.network.clone(),
-                                rule.subprocesses,
-                            ));
+                            return Some(ProcessMatch {
+                                rule_id: Some(rule.id),
+                                rule_label: format!("{} (helper)", rule.name),
+                                network: rule.network.clone(),
+                                subprocesses: rule.subprocesses,
+                                is_hash_exact: rule.matcher.is_hash(),
+                                updated_hash_fallback: false,
+                            });
                         }
                     }
                 }
@@ -324,6 +453,50 @@ impl EngineState {
         }
 
         None
+    }
+
+    /// Evaluates whether a newly spawned process should be permitted on the network.
+    #[allow(dead_code)]
+    pub fn evaluate_process(
+        &self,
+        parent_pid: Option<u32>,
+        identity: &BinaryIdentity,
+    ) -> Option<(String, NetworkPolicy, curb_core::config::SubprocessPolicy)> {
+        self.evaluate_process_detailed(parent_pid, identity)
+            .map(|m| (m.rule_label, m.network, m.subprocesses))
+    }
+
+    /// Records an observed domain for a hash-verified rule in memory. Returns `Some(domain)`
+    /// when newly learned so the caller can persist it asynchronously via `db_writer`.
+    pub fn record_observed_domain(&mut self, rule_id: Uuid, domain: &str) -> Option<String> {
+        let norm = normalize_domain(domain);
+        if norm.is_empty() || norm.parse::<IpAddr>().is_ok() || norm == "localhost" {
+            return None;
+        }
+        let set = self.observed_domains.entry(rule_id).or_default();
+        if set.contains(&norm) {
+            return None;
+        }
+        if set.len() >= MAX_OBSERVED_DOMAINS_PER_RULE {
+            // Keep memory bounded; SQLite performs exact LRU eviction by last_seen.
+            if let Some(victim) = set.iter().next().cloned() {
+                set.remove(&victim);
+            }
+        }
+        set.insert(norm.clone());
+        Some(norm)
+    }
+
+    /// Flags an updated hash-verified rule as requiring admin re-approval because it
+    /// attempted to connect outside its previously observed domains.
+    pub fn flag_reapproval_needed(&mut self, rule_id: Uuid, new_sha256: String) -> bool {
+        match self.pending_reapproval.get(&rule_id) {
+            Some(existing) if existing.eq_ignore_ascii_case(&new_sha256) => false,
+            _ => {
+                self.pending_reapproval.insert(rule_id, new_sha256);
+                true
+            }
+        }
     }
 
     /// Returns known on-disk executable paths for enabled rules and presets so
@@ -467,6 +640,9 @@ impl EngineState {
                 .unwrap_or_default(),
             synced_devices: self.sync_config.synced_devices.clone(),
         };
+        let mut reapproval_needed_rule_ids: Vec<Uuid> =
+            self.pending_reapproval.keys().copied().collect();
+        reapproval_needed_rule_ids.sort();
         ServiceSnapshot {
             config: self.config.clone(),
             password_configured: self.auth.as_ref().is_some_and(|a| a.has_local_password()),
@@ -477,6 +653,7 @@ impl EngineState {
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             playtime_statuses,
             remote_status,
+            reapproval_needed_rule_ids,
         }
     }
 }
@@ -524,26 +701,6 @@ fn path_is_within_normalized_dir(exe_path: &str, norm_dir_with_slash: &str) -> b
     norm_exe.starts_with(norm_dir_with_slash)
 }
 
-/// Last-seen modification times of the persisted files watched for external edits.
-#[derive(Debug, Default)]
-pub struct ExternalFileState {
-    config: Option<std::time::SystemTime>,
-    usage: Option<std::time::SystemTime>,
-    auth: Option<std::time::SystemTime>,
-}
-
-impl ExternalFileState {
-    /// Seeds the state with the files' current mtimes so startup is not treated as a change.
-    pub fn seeded(data_dir: &std::path::Path) -> Self {
-        use curb_core::store::{auth_path, config_path, file_mtime, usage_path};
-        Self {
-            config: file_mtime(&config_path(data_dir)),
-            usage: file_mtime(&usage_path(data_dir)),
-            auth: file_mtime(&auth_path(data_dir)),
-        }
-    }
-}
-
 /// Poison-tolerant locking: a panic on one thread must not cascade into every other
 /// user of the shared state (which would kill the enforcement loops and leave the
 /// firewall in whatever state it was in).
@@ -557,10 +714,12 @@ impl<T> LockExt<T> for Mutex<T> {
     }
 }
 
-/// Thread-safe handle to `EngineState` with IPC request dispatch.
+/// Thread-safe handle to `EngineState` with IPC request dispatch and a single
+/// asynchronous SQLite writer queue.
 #[derive(Clone)]
 pub struct ServiceEngine {
     pub state: Arc<Mutex<EngineState>>,
+    pub db_writer: AsyncDbWriter,
     pub adaptors: curb_core::adaptors::ServiceAdaptors,
     pub reconcile_notify: Arc<Notify>,
     pub dns_refresh_notify: Arc<Notify>,
@@ -584,13 +743,16 @@ impl ServiceEngine {
         data_dir: PathBuf,
         adaptors: curb_core::adaptors::ServiceAdaptors,
     ) -> curb_core::Result<Self> {
+        let engine_state = EngineState::load_with_presets(
+            data_dir.clone(),
+            default_preset_registry(),
+            adaptors.preset_host.clone(),
+        )?;
+        let db_writer = AsyncDbWriter::spawn(data_dir)?;
         let (wfp_dns_sync_tx, wfp_dns_sync_rx) = tokio::sync::watch::channel(0u64);
         Ok(Self {
-            state: Arc::new(Mutex::new(EngineState::load_with_presets(
-                data_dir,
-                default_preset_registry(),
-                adaptors.preset_host.clone(),
-            )?)),
+            state: Arc::new(Mutex::new(engine_state)),
+            db_writer,
             adaptors,
             reconcile_notify: Arc::new(Notify::new()),
             dns_refresh_notify: Arc::new(Notify::new()),
@@ -604,53 +766,79 @@ impl ServiceEngine {
         })
     }
 
+    pub fn open_external_watcher(&self) -> curb_core::Result<ExternalDbWatcher> {
+        let data_dir = self.state.lock_or_recover().data_dir.clone();
+        ExternalDbWatcher::open(&data_dir, self.db_writer.own_revisions())
+    }
+
     pub fn set_relay_status(&self, state: RelayConnectionState, error: Option<String>) {
         let mut guard = self.state.lock_or_recover();
         guard.relay_state = state;
         guard.relay_error = error;
     }
 
-    /// Polls `config.json`, `usage.json` and `auth.json` for edits made by another process
+    /// Records a domain contacted by an enabled hash-verified rule in memory and
+    /// enqueues an asynchronous SQLite write when newly observed.
+    pub fn record_observed_domain(&self, rule_id: Uuid, domain: &str) {
+        let newly_learned = {
+            let mut guard = self.state.lock_or_recover();
+            guard.record_observed_domain(rule_id, domain)
+        };
+        if let Some(norm) = newly_learned {
+            self.db_writer.record_observed_domains(rule_id, vec![norm]);
+        }
+    }
+
+    /// Polls `curb.db` via `PRAGMA data_version` for edits made by another process
     /// (e.g. `curb-cli enable`, `playtime disable-all`, `set-password` while the service is
     /// running) and adopts them, so the service neither ignores nor later overwrites them.
-    pub fn reload_external_changes(&self, seen: &mut ExternalFileState) {
-        use curb_core::store::{auth_path, config_path, external_change, usage_path};
-        let data_dir = self.state.lock_or_recover().data_dir.clone();
-        let mut changed = false;
+    pub fn reload_external_changes(&self, watcher: &mut ExternalDbWatcher) {
+        let changes = watcher.poll();
+        if !changes.config && !changes.usage && !changes.auth {
+            return;
+        }
+        let mut reconcile = false;
 
-        if external_change(&config_path(&data_dir), &mut seen.config) {
-            if let Ok(cfg) = load_config(&data_dir) {
-                let mut guard = self.state.lock_or_recover();
-                if guard.config != cfg {
-                    guard.config = cfg;
-                    guard.config_version = guard.config_version.wrapping_add(1);
-                    guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
-                    guard.refresh_playtime_statuses();
-                    let _ = save_sync_config(&guard.data_dir, &guard.sync_config);
-                    changed = true;
-                    tracing::info!("Reloaded config.json modified by another process");
+        if changes.config {
+            if let Ok(cfg) = watcher.db().load_config() {
+                let sync_to_save = {
+                    let mut guard = self.state.lock_or_recover();
+                    if guard.config != cfg {
+                        guard.config = cfg;
+                        guard.config_version = guard.config_version.wrapping_add(1);
+                        guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
+                        guard.refresh_playtime_statuses();
+                        reconcile = true;
+                        tracing::info!("Reloaded config modified by another process");
+                        Some(guard.sync_config.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(sync_cfg) = sync_to_save {
+                    self.db_writer.save_sync_config_async(sync_cfg);
                 }
             }
         }
-        if external_change(&usage_path(&data_dir), &mut seen.usage) {
-            if let Ok(ledger) = load_usage(&data_dir) {
+        if changes.usage {
+            if let Ok(ledger) = watcher.db().load_usage() {
                 let mut guard = self.state.lock_or_recover();
                 guard.usage_ledger = ledger;
                 guard.refresh_playtime_statuses();
                 guard.config_version = guard.config_version.wrapping_add(1);
-                changed = true;
-                tracing::info!("Reloaded usage.json modified by another process");
+                reconcile = true;
+                tracing::info!("Reloaded usage ledger modified by another process");
             }
         }
-        if external_change(&auth_path(&data_dir), &mut seen.auth) {
-            if let Ok(auth) = load_auth(&data_dir) {
+        if changes.auth {
+            if let Ok(auth) = watcher.db().load_auth() {
                 let mut guard = self.state.lock_or_recover();
                 guard.auth = auth;
                 guard.sessions.lock_all();
-                tracing::info!("Reloaded auth.json modified by another process; sessions revoked");
+                tracing::info!("Reloaded auth modified by another process; sessions revoked");
             }
         }
-        if changed {
+        if reconcile {
             self.notify_reconcile();
         }
     }
@@ -820,12 +1008,12 @@ impl ServiceEngine {
                     // First-run setup: allow setting optional local password when no admin exists yet.
                     return match hash_password(&password) {
                         Ok(new_record) => {
-                            let mut guard = self.state.lock_or_recover();
-                            if let Err(e) = save_auth(&guard.data_dir, &new_record) {
+                            if let Err(e) = self.db_writer.save_auth_sync(new_record.clone()) {
                                 return IpcResponse::Error {
                                     message: format!("Failed to save password: {e}"),
                                 };
                             }
+                            let mut guard = self.state.lock_or_recover();
                             guard.auth = Some(new_record);
                             let token = guard.sessions.issue_token();
                             IpcResponse::Unlocked { token }
@@ -895,7 +1083,7 @@ impl ServiceEngine {
                 // always forced OFF (blocked) until an admin enables it, and existing
                 // rules cannot be overwritten.
                 rule.enabled = false;
-                let mut guard = self.state.lock_or_recover();
+                let guard = self.state.lock_or_recover();
                 if guard.config.rules.iter().any(|r| r.id == rule.id) {
                     return IpcResponse::Error {
                         message: "Cannot modify an existing rule without unlocking.".into(),
@@ -903,26 +1091,101 @@ impl ServiceEngine {
                 }
                 let mut next = guard.config.clone();
                 next.rules.insert(0, rule);
-                if let Err(e) = save_config(&guard.data_dir, &next) {
+                drop(guard);
+                if let Err(e) = self.db_writer.save_config_sync(next.clone()) {
                     return IpcResponse::Error {
                         message: format!("Failed to persist config: {e}"),
                     };
                 }
+                let mut guard = self.state.lock_or_recover();
                 guard.config = next;
                 guard.config_version = guard.config_version.wrapping_add(1);
                 guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
                 guard.refresh_playtime_statuses();
-                let _ = save_sync_config(&guard.data_dir, &guard.sync_config);
+                let sync_cfg = guard.sync_config.clone();
                 let snapshot = guard.snapshot();
                 drop(guard);
+                self.db_writer.save_sync_config_async(sync_cfg);
                 self.notify_reconcile();
                 IpcResponse::Snapshot { data: snapshot }
             }
 
             IpcRequest::DeleteRule { token, id } => {
-                self.mutate_config(&token, |cfg| {
+                let resp = self.mutate_config(&token, |cfg| {
                     cfg.rules.retain(|r| r.id != id);
-                })
+                });
+                if matches!(resp, IpcResponse::Snapshot { .. }) {
+                    {
+                        let mut guard = self.state.lock_or_recover();
+                        guard.observed_domains.remove(&id);
+                        guard.pending_reapproval.remove(&id);
+                    }
+                    self.db_writer.clear_observed_domains(id);
+                }
+                resp
+            }
+
+            IpcRequest::ReapproveRule { token, rule_id } => {
+                let (exe_path_fallback, pending_sha) = {
+                    let mut guard = self.state.lock_or_recover();
+                    if !guard.sessions.validate_and_refresh(&token) {
+                        return IpcResponse::Error {
+                            message: "Admin session locked or expired. Please unlock again.".into(),
+                        };
+                    }
+                    let Some(rule) = guard.config.rules.iter().find(|r| r.id == rule_id) else {
+                        return IpcResponse::Error {
+                            message: "Rule not found.".into(),
+                        };
+                    };
+                    if !rule.matcher.is_hash() {
+                        return IpcResponse::Error {
+                            message: "Only hash-verified rules require re-approval.".into(),
+                        };
+                    }
+                    (
+                        rule.exe_path.clone(),
+                        guard.pending_reapproval.get(&rule_id).cloned(),
+                    )
+                };
+
+                let new_sha256 = match pending_sha.filter(|s| !s.is_empty()) {
+                    Some(sha) => sha,
+                    None => match exe_path_fallback
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .and_then(|p| {
+                            self.adaptors
+                                .verifier
+                                .inspect_binary(std::path::Path::new(p))
+                                .ok()
+                        })
+                        .map(|id| id.sha256)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(sha) => sha,
+                        None => {
+                            return IpcResponse::Error {
+                                message: "Could not read the updated executable on disk to compute its new hash.".into(),
+                            };
+                        }
+                    },
+                };
+
+                let resp = self.mutate_config(&token, |cfg| {
+                    if let Some(rule) = cfg.rules.iter_mut().find(|r| r.id == rule_id) {
+                        rule.matcher.update_hash(new_sha256);
+                    }
+                });
+                if matches!(resp, IpcResponse::Snapshot { .. }) {
+                    let snapshot = {
+                        let mut guard = self.state.lock_or_recover();
+                        guard.pending_reapproval.remove(&rule_id);
+                        guard.snapshot()
+                    };
+                    return IpcResponse::Snapshot { data: snapshot };
+                }
+                resp
             }
 
             IpcRequest::SetPlaytimeLimitsEnabled { token, enabled } => {
@@ -941,13 +1204,14 @@ impl ServiceEngine {
                 guard.usage_ledger.reset_rule(rule_id, Local::now());
                 guard.refresh_playtime_statuses();
                 guard.config_version = guard.config_version.wrapping_add(1);
-                if let Err(e) = save_usage(&guard.data_dir, &guard.usage_ledger) {
+                let ledger = guard.usage_ledger.clone();
+                let snapshot = guard.snapshot();
+                drop(guard);
+                if let Err(e) = self.db_writer.save_usage_sync(ledger) {
                     return IpcResponse::Error {
                         message: format!("Failed to persist usage: {e}"),
                     };
                 }
-                let snapshot = guard.snapshot();
-                drop(guard);
                 self.notify_reconcile();
                 IpcResponse::Snapshot { data: snapshot }
             }
@@ -962,13 +1226,14 @@ impl ServiceEngine {
                 guard.usage_ledger.reset_all(Local::now());
                 guard.refresh_playtime_statuses();
                 guard.config_version = guard.config_version.wrapping_add(1);
-                if let Err(e) = save_usage(&guard.data_dir, &guard.usage_ledger) {
+                let ledger = guard.usage_ledger.clone();
+                let snapshot = guard.snapshot();
+                drop(guard);
+                if let Err(e) = self.db_writer.save_usage_sync(ledger) {
                     return IpcResponse::Error {
                         message: format!("Failed to persist usage: {e}"),
                     };
                 }
-                let snapshot = guard.snapshot();
-                drop(guard);
                 self.notify_reconcile();
                 IpcResponse::Snapshot { data: snapshot }
             }
@@ -1001,12 +1266,12 @@ impl ServiceEngine {
                 match hash_password(&new_password) {
                     Ok(mut new_record) => {
                         new_record.admins = existing_admins;
-                        let mut guard = self.state.lock_or_recover();
-                        if let Err(e) = save_auth(&guard.data_dir, &new_record) {
+                        if let Err(e) = self.db_writer.save_auth_sync(new_record.clone()) {
                             return IpcResponse::Error {
                                 message: format!("Failed to save password: {e}"),
                             };
                         }
+                        let mut guard = self.state.lock_or_recover();
                         guard.auth = Some(new_record);
                         guard.sessions.lock_all_except(&token);
                         IpcResponse::Ok
@@ -1025,7 +1290,6 @@ impl ServiceEngine {
                         message: "Admin session locked or expired. Please unlock again.".into(),
                     };
                 }
-                let data_dir = guard.data_dir.clone();
                 let Some(auth) = guard.auth.as_mut() else {
                     return IpcResponse::Snapshot {
                         data: guard.snapshot(),
@@ -1037,16 +1301,24 @@ impl ServiceEngine {
                     };
                 }
                 if auth.has_local_password() {
-                    auth.password_hash.clear();
-                    auth.updated_at = Utc::now();
-                    if let Err(e) = save_auth(&data_dir, auth) {
+                    let mut next_auth = auth.clone();
+                    next_auth.password_hash.clear();
+                    next_auth.updated_at = Utc::now();
+                    drop(guard);
+                    if let Err(e) = self.db_writer.save_auth_sync(next_auth.clone()) {
                         return IpcResponse::Error {
                             message: format!("Failed to update auth: {e}"),
                         };
                     }
+                    let mut guard = self.state.lock_or_recover();
+                    guard.auth = Some(next_auth);
                     guard.sessions.lock_all_except(&token);
                     guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
-                    let _ = save_sync_config(&data_dir, &guard.sync_config);
+                    let sync_cfg = guard.sync_config.clone();
+                    let snapshot = guard.snapshot();
+                    drop(guard);
+                    self.db_writer.save_sync_config_async(sync_cfg);
+                    return IpcResponse::Snapshot { data: snapshot };
                 }
                 IpcResponse::Snapshot {
                     data: guard.snapshot(),
@@ -1073,12 +1345,17 @@ impl ServiceEngine {
                 let mut guard = self.state.lock_or_recover();
                 match guard.sessions.finish_unlock_peer(admin) {
                     Ok((token, admin_id)) => {
-                        let data_dir = guard.data_dir.clone();
-                        if let Some(auth) = guard.auth.as_mut() {
+                        let auth_to_save = if let Some(auth) = guard.auth.as_mut() {
                             if let Some(adm) = auth.admins.iter_mut().find(|a| a.id == admin_id) {
                                 adm.last_unlock_at = Some(Utc::now());
                             }
-                            let _ = save_auth(&data_dir, auth);
+                            Some(auth.clone())
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some(auth) = auth_to_save {
+                            let _ = self.db_writer.save_auth_sync(auth);
                         }
                         IpcResponse::Unlocked { token }
                     }
@@ -1103,14 +1380,15 @@ impl ServiceEngine {
                 }
                 guard.sync_config.device_name = trimmed;
                 guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
-                if let Err(e) = save_sync_config(&guard.data_dir, &guard.sync_config) {
+                let sync_cfg = guard.sync_config.clone();
+                let snapshot = guard.snapshot();
+                drop(guard);
+                if let Err(e) = self.db_writer.save_sync_config_sync(sync_cfg) {
                     return IpcResponse::Error {
                         message: format!("Failed to save device name: {e}"),
                     };
                 }
-                IpcResponse::Snapshot {
-                    data: guard.snapshot(),
-                }
+                IpcResponse::Snapshot { data: snapshot }
             }
 
             IpcRequest::CreateInvite { token, kind } => {
@@ -1128,11 +1406,12 @@ impl ServiceEngine {
                     };
                 }
                 // Auto-enable default relay if none configured yet so invites work out of the box.
+                let mut sync_to_save = None;
                 if guard.sync_config.relay_url.trim().is_empty() {
                     guard.sync_config.relay_url = DEFAULT_RELAY_URL.to_string();
                     guard.relay_state = RelayConnectionState::Connecting;
                     guard.relay_error = None;
-                    let _ = save_sync_config(&guard.data_dir, &guard.sync_config);
+                    sync_to_save = Some(guard.sync_config.clone());
                 }
                 let now = Utc::now();
                 guard.pending_invites.retain(|_, inv| inv.expires_at > now);
@@ -1151,7 +1430,6 @@ impl ServiceEngine {
                 );
                 let all_invites: Vec<PendingInviteRecord> =
                     guard.pending_invites.values().cloned().collect();
-                let _ = save_pending_invites(&guard.data_dir, &all_invites);
                 let invite = InviteToken {
                     kind,
                     target_peer_id: guard.peer_identity.peer_id(),
@@ -1160,6 +1438,11 @@ impl ServiceEngine {
                     device_name: guard.sync_config.device_name.clone(),
                     direct_addr: None,
                 };
+                drop(guard);
+                if let Some(sync_cfg) = sync_to_save {
+                    self.db_writer.save_sync_config_async(sync_cfg);
+                }
+                self.db_writer.save_pending_invites_async(all_invites);
                 self.relay_notify.notify_waiters();
                 IpcResponse::InviteCreated {
                     short_uri: invite.to_short_uri(),
@@ -1180,7 +1463,7 @@ impl ServiceEngine {
                 let norm_code = normalize_invite_code(&code);
                 // Take the invite and (for friend-admin invites) prepare the new admin
                 // credential *before* re-taking `state`, since Argon2 hashing is slow.
-                let (invite, prepared_auth) = {
+                let (invite, prepared_auth, remaining_invites) = {
                     let mut guard = self.state.lock_or_recover();
                     guard.pending_invites.retain(|_, inv| inv.expires_at > now);
                     let Some(invite) = guard.pending_invites.remove(&norm_code) else {
@@ -1190,18 +1473,19 @@ impl ServiceEngine {
                     };
                     let remaining: Vec<PendingInviteRecord> =
                         guard.pending_invites.values().cloned().collect();
-                    let _ = save_pending_invites(&guard.data_dir, &remaining);
-                    (invite, guard.auth.clone())
+                    (invite, guard.auth.clone(), remaining)
                 };
+                self.db_writer.save_pending_invites_async(remaining_invites);
                 let prepared_auth = if invite.kind == InviteKind::FriendAdmin {
                     let mut auth = prepared_auth.unwrap_or_else(AuthRecord::empty);
                     if let Err(e) = auth.add_admin(name.clone(), Some(peer_id.clone()), &password) {
                         // Restore invite if validation (e.g. short password) failed.
-                        let mut guard = self.state.lock_or_recover();
-                        guard.pending_invites.insert(norm_code, invite);
-                        let all: Vec<PendingInviteRecord> =
-                            guard.pending_invites.values().cloned().collect();
-                        let _ = save_pending_invites(&guard.data_dir, &all);
+                        let all: Vec<PendingInviteRecord> = {
+                            let mut guard = self.state.lock_or_recover();
+                            guard.pending_invites.insert(norm_code, invite);
+                            guard.pending_invites.values().cloned().collect()
+                        };
+                        self.db_writer.save_pending_invites_async(all);
                         return IpcResponse::Error {
                             message: e.to_string(),
                         };
@@ -1210,18 +1494,22 @@ impl ServiceEngine {
                 } else {
                     None
                 };
-                let mut guard = self.state.lock_or_recover();
 
-                let data_dir = guard.data_dir.clone();
+                if invite.kind == InviteKind::FriendAdmin {
+                    if let Some(auth) = &prepared_auth {
+                        if let Err(e) = self.db_writer.save_auth_sync(auth.clone()) {
+                            return IpcResponse::Error {
+                                message: format!("Failed to save friend admin: {e}"),
+                            };
+                        }
+                    }
+                }
+
+                let mut guard = self.state.lock_or_recover();
                 let mut group_key_hex = None;
                 match invite.kind {
                     InviteKind::FriendAdmin => {
                         if let Some(auth) = prepared_auth {
-                            if let Err(e) = save_auth(&data_dir, &auth) {
-                                return IpcResponse::Error {
-                                    message: format!("Failed to save friend admin: {e}"),
-                                };
-                            }
                             guard.auth = Some(auth);
                         }
                     }
@@ -1246,11 +1534,15 @@ impl ServiceEngine {
                     }
                 }
                 guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
-                let _ = save_sync_config(&data_dir, &guard.sync_config);
+                let sync_cfg = guard.sync_config.clone();
+                let device_name = guard.sync_config.device_name.clone();
+                let my_peer_id = guard.peer_identity.peer_id();
+                drop(guard);
+                self.db_writer.save_sync_config_async(sync_cfg);
 
                 IpcResponse::InviteRedeemed {
-                    device_name: guard.sync_config.device_name.clone(),
-                    peer_id: guard.peer_identity.peer_id(),
+                    device_name,
+                    peer_id: my_peer_id,
                     group_key_hex,
                 }
             }
@@ -1263,25 +1555,29 @@ impl ServiceEngine {
                         message: "Admin session locked or expired. Please unlock again.".into(),
                     };
                 }
-                let data_dir = guard.data_dir.clone();
-                let removed = if let Some(auth) = guard.auth.as_mut() {
+                let next_auth = guard.auth.clone().and_then(|mut auth| {
                     if auth.remove_admin(admin_id) {
-                        if let Err(e) = save_auth(&data_dir, auth) {
-                            return IpcResponse::Error {
-                                message: format!("Failed to save admin list: {e}"),
-                            };
-                        }
-                        true
+                        Some(auth)
                     } else {
-                        false
+                        None
                     }
-                } else {
-                    false
-                };
-                if removed {
+                });
+                if let Some(auth) = next_auth {
+                    drop(guard);
+                    if let Err(e) = self.db_writer.save_auth_sync(auth.clone()) {
+                        return IpcResponse::Error {
+                            message: format!("Failed to save admin list: {e}"),
+                        };
+                    }
+                    let mut guard = self.state.lock_or_recover();
+                    guard.auth = Some(auth);
                     guard.sessions.lock_all_except(&token);
                     guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
-                    let _ = save_sync_config(&data_dir, &guard.sync_config);
+                    let sync_cfg = guard.sync_config.clone();
+                    let snapshot = guard.snapshot();
+                    drop(guard);
+                    self.db_writer.save_sync_config_async(sync_cfg);
+                    return IpcResponse::Snapshot { data: snapshot };
                 }
                 IpcResponse::Snapshot {
                     data: guard.snapshot(),
@@ -1310,15 +1606,16 @@ impl ServiceEngine {
                     guard.relay_state = RelayConnectionState::Connecting;
                     guard.relay_error = None;
                 }
-                if let Err(e) = save_sync_config(&guard.data_dir, &guard.sync_config) {
+                let sync_cfg = guard.sync_config.clone();
+                let snapshot = guard.snapshot();
+                drop(guard);
+                if let Err(e) = self.db_writer.save_sync_config_sync(sync_cfg) {
                     return IpcResponse::Error {
                         message: format!("Failed to save sync settings: {e}"),
                     };
                 }
                 self.relay_notify.notify_waiters();
-                IpcResponse::Snapshot {
-                    data: guard.snapshot(),
-                }
+                IpcResponse::Snapshot { data: snapshot }
             }
 
             IpcRequest::RetryRelayConnection => {
@@ -1414,14 +1711,20 @@ impl ServiceEngine {
         }
     }
 
-    /// Marks a pending invite as published to the relay dropbox and persists `pending_invites.json`.
+    /// Marks a pending invite as published to the relay dropbox and persists to `curb.db`.
     pub fn mark_invite_published(&self, code: &str) {
         let norm = normalize_invite_code(code);
-        let mut guard = self.state.lock_or_recover();
-        if let Some(inv) = guard.pending_invites.get_mut(&norm) {
-            inv.published = true;
-            let all: Vec<PendingInviteRecord> = guard.pending_invites.values().cloned().collect();
-            let _ = save_pending_invites(&guard.data_dir, &all);
+        let all = {
+            let mut guard = self.state.lock_or_recover();
+            if let Some(inv) = guard.pending_invites.get_mut(&norm) {
+                inv.published = true;
+                Some(guard.pending_invites.values().cloned().collect())
+            } else {
+                None
+            }
+        };
+        if let Some(all) = all {
+            self.db_writer.save_pending_invites_async(all);
         }
     }
 
@@ -1429,28 +1732,33 @@ impl ServiceEngine {
     where
         F: FnOnce(&mut Config),
     {
-        let mut guard = self.state.lock_or_recover();
-        if !guard.sessions.validate_and_refresh(token) {
-            return IpcResponse::Error {
-                message: "Admin session locked or expired. Please unlock again.".into(),
-            };
-        }
-        // Apply to a copy and persist first so a failed save never leaves the live
-        // (enforced) config diverged from what the UI is told and from disk.
-        let mut next = guard.config.clone();
-        update(&mut next);
-        if let Err(e) = save_config(&guard.data_dir, &next) {
+        let next = {
+            let mut guard = self.state.lock_or_recover();
+            if !guard.sessions.validate_and_refresh(token) {
+                return IpcResponse::Error {
+                    message: "Admin session locked or expired. Please unlock again.".into(),
+                };
+            }
+            // Apply to a copy and persist first so a failed save never leaves the live
+            // (enforced) config diverged from what the UI is told and from disk.
+            let mut next = guard.config.clone();
+            update(&mut next);
+            next
+        };
+        if let Err(e) = self.db_writer.save_config_sync(next.clone()) {
             return IpcResponse::Error {
                 message: format!("Failed to persist config: {e}"),
             };
         }
-        guard.config = next;
-        guard.config_version = guard.config_version.wrapping_add(1);
-        guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
-        guard.refresh_playtime_statuses();
-        let _ = save_sync_config(&guard.data_dir, &guard.sync_config);
-        let snapshot = guard.snapshot();
-        drop(guard);
+        let (sync_cfg, snapshot) = {
+            let mut guard = self.state.lock_or_recover();
+            guard.config = next;
+            guard.config_version = guard.config_version.wrapping_add(1);
+            guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
+            guard.refresh_playtime_statuses();
+            (guard.sync_config.clone(), guard.snapshot())
+        };
+        self.db_writer.save_sync_config_async(sync_cfg);
         self.notify_reconcile();
         IpcResponse::Snapshot { data: snapshot }
     }
@@ -1562,9 +1870,11 @@ mod tests {
             TrackedProcess {
                 pid: 4242,
                 identity: game,
+                rule_id: None,
                 rule_label: "DRG".into(),
                 network: NetworkPolicy::default(),
                 allow_subprocesses: SubprocessPolicy::SameSignerOrDir,
+                is_hash_exact: false,
                 dynamic_filter_ids: vec![1, 2],
             },
         );
@@ -2438,6 +2748,175 @@ mod tests {
             }
             other => panic!("Expected Snapshot, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_hash_rule_records_domains_falls_back_on_update_and_allows_remote_reapproval() {
+        use curb_core::config::{Rule, SubprocessPolicy};
+        use curb_core::sync::InviteKind;
+
+        let dir = std::env::temp_dir().join(format!("curb-smart-hash-{}", Uuid::new_v4()));
+        let engine = ServiceEngine::new(dir.clone()).unwrap();
+
+        // Set up a local admin and a remote friend admin.
+        let token = match engine.handle_request(IpcRequest::Unlock {
+            password: "local-password".into(),
+        }) {
+            IpcResponse::Unlocked { token } => token,
+            other => panic!("Expected Unlocked, got {other:?}"),
+        };
+        let invite_code = match engine.handle_request(IpcRequest::CreateInvite {
+            token: token.clone(),
+            kind: InviteKind::FriendAdmin,
+        }) {
+            IpcResponse::InviteCreated { code, .. } => code,
+            other => panic!("Expected InviteCreated, got {other:?}"),
+        };
+        let friend_peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::RedeemInvite {
+                    code: invite_code,
+                    peer_id: friend_peer.into(),
+                    name: "Alex".into(),
+                    password: "friend-password".into(),
+                }
+            ),
+            IpcResponse::InviteRedeemed { .. }
+        ));
+        let remote_token = match engine.handle_remote_request(
+            friend_peer,
+            IpcRequest::UnlockAsPeer {
+                peer_id: friend_peer.into(),
+                password: "friend-password".into(),
+            },
+        ) {
+            IpcResponse::Unlocked { token } => token,
+            other => panic!("Expected remote Unlocked, got {other:?}"),
+        };
+
+        // Add an enabled hash-verified app rule.
+        let rule_id = Uuid::new_v4();
+        let rule = Rule {
+            id: rule_id,
+            name: "IndieGame".into(),
+            enabled: true,
+            matcher: ExecutableMatcher::Hash {
+                sha256: "oldhash111".into(),
+                filename_hint: "indie.exe".into(),
+            },
+            network: NetworkPolicy::default(),
+            subprocesses: SubprocessPolicy::SameSignerOrDir,
+            exe_hint: "indie.exe".into(),
+            exe_path: Some(r"C:\Games\Indie\indie.exe".into()),
+            playtime_limit: None,
+            created_at: Utc::now(),
+        };
+        assert!(matches!(
+            engine.handle_request(IpcRequest::UpsertRule {
+                token: token.clone(),
+                rule,
+            }),
+            IpcResponse::Snapshot { .. }
+        ));
+
+        // 1. Original binary matches exactly as a hash rule and records observed domains.
+        let orig_bin = BinaryIdentity {
+            path: r"C:\Games\Indie\indie.exe".into(),
+            filename: "indie.exe".into(),
+            sha256: "oldhash111".into(),
+            signature: None,
+            product_name: None,
+            original_filename: None,
+            file_description: None,
+        };
+        let exact = engine
+            .state
+            .lock_or_recover()
+            .evaluate_process_detailed(None, &orig_bin)
+            .expect("exact hash match");
+        assert!(exact.is_hash_exact);
+        assert!(!exact.updated_hash_fallback);
+        assert_eq!(exact.rule_id, Some(rule_id));
+
+        engine.record_observed_domain(rule_id, "api.indiegame.com");
+        engine.db_writer.flush();
+
+        // Persisted in SQLite and reloads cleanly across restart.
+        let persisted = CurbDb::open(&dir)
+            .unwrap()
+            .load_observed_domains(rule_id)
+            .unwrap();
+        assert_eq!(persisted, vec!["api.indiegame.com".to_string()]);
+
+        // 2. App updates on disk (same path, new hash): falls back to recorded domains only.
+        let updated_bin = BinaryIdentity {
+            sha256: "newhash222".into(),
+            ..orig_bin.clone()
+        };
+        let fallback = engine
+            .state
+            .lock_or_recover()
+            .evaluate_process_detailed(None, &updated_bin)
+            .expect("updated hash fallback match");
+        assert!(!fallback.is_hash_exact);
+        assert!(fallback.updated_hash_fallback);
+        assert_eq!(fallback.subprocesses, SubprocessPolicy::Disabled);
+        assert_eq!(
+            fallback.network.dns_whitelist,
+            Some(vec!["api.indiegame.com".to_string()])
+        );
+
+        // A rogue binary with the same filename in a different folder does NOT match fallback.
+        let rogue_bin = BinaryIdentity {
+            path: r"C:\Users\Alex\Downloads\indie.exe".into(),
+            ..updated_bin.clone()
+        };
+        assert!(engine
+            .state
+            .lock_or_recover()
+            .evaluate_process_detailed(None, &rogue_bin)
+            .is_none());
+
+        // 3. Attempting a new destination flags re-approval; snapshot exposes only the rule ID.
+        assert!(engine
+            .state
+            .lock_or_recover()
+            .flag_reapproval_needed(rule_id, "newhash222".into()));
+        let snap = engine.state.lock_or_recover().snapshot();
+        assert_eq!(snap.reapproval_needed_rule_ids, vec![rule_id]);
+
+        // 4. Remote admin re-approves the updated binary -> hash updates and warning clears.
+        match engine.handle_remote_request(
+            friend_peer,
+            IpcRequest::ReapproveRule {
+                token: remote_token,
+                rule_id,
+            },
+        ) {
+            IpcResponse::Snapshot { data } => {
+                assert!(data.reapproval_needed_rule_ids.is_empty());
+                let updated_rule = data
+                    .config
+                    .rules
+                    .iter()
+                    .find(|r| r.id == rule_id)
+                    .unwrap();
+                assert!(updated_rule.matcher.matches(&updated_bin));
+            }
+            other => panic!("Expected Snapshot from remote ReapproveRule, got {other:?}"),
+        }
+
+        let post_reapprove = engine
+            .state
+            .lock_or_recover()
+            .evaluate_process_detailed(None, &updated_bin)
+            .expect("exact hash match after re-approval");
+        assert!(post_reapprove.is_hash_exact);
+        assert!(!post_reapprove.updated_hash_fallback);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

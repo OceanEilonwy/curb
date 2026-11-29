@@ -254,6 +254,7 @@ impl LocalStandardRuntime {
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             playtime_statuses,
             remote_status: Default::default(),
+            reapproval_needed_rule_ids: Vec::new(),
         }
     }
 
@@ -391,6 +392,7 @@ impl LocalStandardRuntime {
             IpcRequest::DeleteRule { token, id } => {
                 self.mutate(&token, |cfg| cfg.rules.retain(|r| r.id != id))
             }
+            IpcRequest::ReapproveRule { token, .. } => self.mutate(&token, |_| {}),
             IpcRequest::SetPlaytimeLimitsEnabled { token, enabled } => {
                 self.mutate(&token, |cfg| cfg.playtime_limits_enabled = enabled)
             }

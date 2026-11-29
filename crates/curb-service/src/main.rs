@@ -293,23 +293,25 @@ async fn run_service_runtime(
         });
     }
 
-    // Pick up edits made to config/usage/auth files by `curb-cli` while we are running.
-    {
+    // Pick up edits made to `curb.db` by `curb-cli` while we are running.
+    if let Ok(mut watcher) = engine.open_external_watcher() {
         let watch_engine = engine.clone();
         let mut watch_shutdown = shutdown_rx.clone();
-        let mut seen = engine::ExternalFileState::seeded(&data_dir);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
                         let eng = watch_engine.clone();
-                        seen = tokio::task::spawn_blocking(move || {
-                            eng.reload_external_changes(&mut seen);
-                            seen
+                        watcher = match tokio::task::spawn_blocking(move || {
+                            eng.reload_external_changes(&mut watcher);
+                            watcher
                         })
                         .await
-                        .unwrap_or_default();
+                        {
+                            Ok(w) => w,
+                            Err(_) => break,
+                        };
                     }
                     _ = watch_shutdown.changed() => {
                         if *watch_shutdown.borrow() { break; }

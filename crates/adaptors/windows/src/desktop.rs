@@ -3,16 +3,25 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use curb_core::adaptors::{AppIcon, AppIconRequest, DesktopIntegration};
+use curb_core::install_check::{AccountPrivilege, HostEnvironment, InstallScope};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, WAIT_TIMEOUT};
 use windows::Win32::Networking::WinInet::{
     InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
 };
+use windows::Win32::Security::{
+    AllocateAndInitializeSid, CheckTokenMembership, FreeSid, GetTokenInformation,
+    TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited, PSID,
+    SID_IDENTIFIER_AUTHORITY, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+    REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -112,7 +121,7 @@ pub fn cleanup_user_desktop_config(remove_user_data: bool) -> Vec<String> {
             cleaned.push(format!("Removed {}", flag.display()));
         }
         if remove_user_data {
-            for name in ["config.json", "auth.json"] {
+            for name in ["curb.db", "curb.db-wal", "curb.db-shm", "config.json", "auth.json"] {
                 let p = user_dir.join(name);
                 if p.exists() && std::fs::remove_file(&p).is_ok() {
                     cleaned.push(format!("Removed {}", p.display()));
@@ -296,6 +305,212 @@ impl DesktopIntegration for WindowsDesktopIntegration {
     fn resolve_app_icon(&self, req: &AppIconRequest<'_>) -> Option<AppIcon> {
         crate::icons::resolve_app_icon(req)
     }
+
+    fn inspect_host_environment(&self) -> HostEnvironment {
+        inspect_windows_host_environment()
+    }
+}
+
+/// Inspects the Windows host environment: UAC split-token / Administrators group membership,
+/// All Users vs Per-User install scope, `CurbService` state, `ProgramData\Curb` ACL lock,
+/// and HKCU/HKLM login autostart registration.
+pub fn inspect_windows_host_environment() -> HostEnvironment {
+    let (account_privilege, account_detail) = detect_windows_account_privilege();
+    let exe_path = std::env::current_exe().unwrap_or_default();
+    let exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    let install_scope = if exe_lower.contains("\\program files\\")
+        || exe_lower.contains("\\program files (x86)\\")
+    {
+        InstallScope::AllUsers
+    } else if exe_lower.contains("\\appdata\\") {
+        InstallScope::PerUser
+    } else {
+        InstallScope::Portable
+    };
+
+    let (service_installed, service_running) = crate::scm::query_service_installed_and_running();
+    let data_dir = crate::default_data_dir();
+    let data_dir_locked = is_windows_data_dir_locked(&data_dir);
+    let autostart_configured =
+        has_run_registry_entry(HKEY_CURRENT_USER) || has_run_registry_entry(HKEY_LOCAL_MACHINE);
+
+    HostEnvironment {
+        account_privilege,
+        account_detail,
+        install_scope,
+        install_location: exe_path.display().to_string(),
+        service_installed,
+        service_running,
+        // Unprivileged callers rely on CurbService IPC snapshot for WFP filter count;
+        // if CurbService is running, report firewall_active tentatively and let
+        // evaluate_installation cross-check active_wfp_filters when a snapshot is available.
+        firewall_active: service_running,
+        data_dir_locked,
+        autostart_configured,
+    }
+}
+
+fn detect_windows_account_privilege() -> (AccountPrivilege, String) {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return (
+                AccountPrivilege::Unknown,
+                "Could not query current Windows access token.".into(),
+            );
+        }
+
+        let mut elev_type = TOKEN_ELEVATION_TYPE::default();
+        let mut ret_len = 0u32;
+        let has_elev_type = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut elev_type as *mut TOKEN_ELEVATION_TYPE as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+
+        if has_elev_type {
+            if elev_type == TokenElevationTypeFull {
+                let _ = CloseHandle(token);
+                return (
+                    AccountPrivilege::ElevatedAdmin,
+                    "Running with an elevated Windows Administrator token.".into(),
+                );
+            }
+            if elev_type == TokenElevationTypeLimited {
+                let _ = CloseHandle(token);
+                return (
+                    AccountPrivilege::OsAdmin,
+                    "Windows Administrator account (UAC split-token — can elevate and bypass Curb)."
+                        .into(),
+                );
+            }
+        }
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut elev_len = 0u32;
+        let is_elevated = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut elev_len,
+        )
+        .is_ok()
+            && elevation.TokenIsElevated != 0;
+        let _ = CloseHandle(token);
+
+        let is_admin_member = is_builtin_administrators_member();
+        if is_elevated || is_admin_member {
+            (
+                AccountPrivilege::ElevatedAdmin,
+                "Windows Administrator account (member of BUILTIN\\Administrators).".into(),
+            )
+        } else {
+            (
+                AccountPrivilege::StandardUser,
+                "Standard Windows user account (not in Administrators).".into(),
+            )
+        }
+    }
+}
+
+fn is_builtin_administrators_member() -> bool {
+    const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
+    const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
+    let nt_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 5],
+    };
+    unsafe {
+        let mut sid = PSID::default();
+        if AllocateAndInitializeSid(
+            &nt_authority,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut sid,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut is_member = BOOL(0);
+        let ok = CheckTokenMembership(None, sid, &mut is_member).is_ok();
+        let _ = FreeSid(sid);
+        ok && is_member.as_bool()
+    }
+}
+
+fn is_windows_data_dir_locked(data_dir: &Path) -> bool {
+    if !data_dir.is_dir() || !data_dir.join("bin").join("curb-service.exe").exists() {
+        return false;
+    }
+    // Inspect ACLs via icacls (read-only): ensure Users / Everyone do not hold write/modify/full rights.
+    let Ok(out) = std::process::Command::new("icacls.exe")
+        .arg(data_dir)
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("builtin\\users:") || trimmed.contains("\\users:") || trimmed.contains("everyone:") {
+            if trimmed.contains("(f)")
+                || trimmed.contains("(m)")
+                || trimmed.contains("(w)")
+                || trimmed.contains(",w")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn has_run_registry_entry(root: HKEY) -> bool {
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "Curb\0".encode_utf16().collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut byte_len = 0u32;
+        let exists = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
 }
 
 fn locate_bundled_binaries() -> Result<(PathBuf, PathBuf), String> {
@@ -345,8 +560,21 @@ fn run_elevated_windows(exe: &Path, params: &str) -> Result<(), String> {
         ShellExecuteExW(&mut sei)
             .map_err(|_| "Administrator approval was canceled or blocked.".to_string())?;
         if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
-            let _ = WaitForSingleObject(sei.hProcess, 30_000);
+            let wait_res = WaitForSingleObject(sei.hProcess, 30_000);
+            let mut exit_code = 0u32;
+            let got_exit = GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok();
             let _ = CloseHandle(sei.hProcess);
+            if wait_res == WAIT_TIMEOUT {
+                return Err(
+                    "Elevated Curb installer timed out after 30 seconds. Check Windows Services or try again."
+                        .into(),
+                );
+            }
+            if got_exit && exit_code != 0 {
+                return Err(format!(
+                    "Elevated Curb installer failed (exit code {exit_code})."
+                ));
+            }
         }
     }
     Ok(())

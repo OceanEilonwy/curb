@@ -543,7 +543,7 @@ fn evaluate_linux_packet(
             return NfqueueVerdict::AcceptAndMark(policy_ct_mark);
         }
 
-        let direct = guard.evaluate_process(ctx.ppid, &identity);
+        let direct = guard.evaluate_process_detailed(ctx.ppid, &identity);
         let proton = if direct.is_none() && is_proton_or_wine_loader(&identity) {
             collect_proton_candidates(&guard)
         } else {
@@ -560,45 +560,80 @@ fn evaluate_linux_packet(
         evaluate_proton_candidates(engine.adaptors.verifier.as_ref(), ctx.pid, &proton_candidates)
     });
 
-    let mut guard = engine.state.lock_or_recover();
-    if !guard.config.mode.is_actively_enforcing(Utc::now()) {
-        return NfqueueVerdict::Accept;
-    }
-
-    if let Some((rule_label, network, subprocesses)) = matched {
-        let proto_ok = match ctx.tuple.proto {
-            L4Proto::Tcp => network.allow_tcp,
-            L4Proto::Udp => network.allow_udp,
-        };
-        if proto_ok {
-            let ip_ok = match &network.dns_whitelist {
-                None => true,
-                Some(patterns) => {
-                    let allowed_ips = guard.dns_cache.allowed_ips_for_patterns(patterns);
-                    allowed_ips.contains(&ctx.tuple.dst_ip)
-                        || (ctx.tuple.proto == L4Proto::Udp
-                            && is_lan_multicast_cast(ctx.tuple.dst_ip, ctx.tuple.dst_port))
-                }
-            };
-            if ip_ok {
-                if let Some(p) = ctx.pid {
-                    guard.tracked_processes.insert(
-                        p,
-                        TrackedProcess {
-                            pid: p,
-                            identity: identity.clone(),
-                            rule_label,
-                            network,
-                            allow_subprocesses: subprocesses,
-                            dynamic_filter_ids: Vec::new(),
-                        },
-                    );
-                }
-                return NfqueueVerdict::AcceptAndMark(policy_ct_mark);
-            }
+    let mut domain_to_persist: Option<(Uuid, String)> = None;
+    let verdict = {
+        let mut guard = engine.state.lock_or_recover();
+        if !guard.config.mode.is_actively_enforcing(Utc::now()) {
+            return NfqueueVerdict::Accept;
         }
+
+        if let Some(m) = matched {
+            let proto_ok = match ctx.tuple.proto {
+                L4Proto::Tcp => m.network.allow_tcp,
+                L4Proto::Udp => m.network.allow_udp,
+            };
+            if proto_ok {
+                let ip_ok = match &m.network.dns_whitelist {
+                    None => true,
+                    Some(patterns) => {
+                        let allowed_ips = guard.dns_cache.allowed_ips_for_patterns(patterns);
+                        allowed_ips.contains(&ctx.tuple.dst_ip)
+                            || (ctx.tuple.proto == L4Proto::Udp
+                                && is_lan_multicast_cast(ctx.tuple.dst_ip, ctx.tuple.dst_port))
+                    }
+                };
+                if ip_ok {
+                    if m.is_hash_exact {
+                        if let Some(rule_id) = m.rule_id {
+                            if let Some(domain) = guard.dns_cache.domain_for_ip(ctx.tuple.dst_ip) {
+                                if let Some(norm) = guard.record_observed_domain(rule_id, &domain) {
+                                    domain_to_persist = Some((rule_id, norm));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(p) = ctx.pid {
+                        guard.tracked_processes.insert(
+                            p,
+                            TrackedProcess {
+                                pid: p,
+                                identity: identity.clone(),
+                                rule_id: m.rule_id,
+                                rule_label: m.rule_label,
+                                network: m.network,
+                                allow_subprocesses: m.subprocesses,
+                                is_hash_exact: m.is_hash_exact,
+                                dynamic_filter_ids: Vec::new(),
+                            },
+                        );
+                    }
+                    Some(NfqueueVerdict::AcceptAndMark(policy_ct_mark))
+                } else {
+                    if m.updated_hash_fallback {
+                        if let Some(rule_id) = m.rule_id {
+                            guard.flag_reapproval_needed(rule_id, identity.sha256.clone());
+                        }
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((rule_id, domain)) = domain_to_persist {
+        engine
+            .db_writer
+            .record_observed_domains(rule_id, vec![domain]);
+    }
+    if let Some(v) = verdict {
+        return v;
     }
 
+    let mut guard = engine.state.lock_or_recover();
     let resolved_domain = guard.dns_cache.domain_for_ip(ctx.tuple.dst_ip);
     let is_steam_community = resolved_domain
         .as_deref()
@@ -693,6 +728,7 @@ fn is_proton_or_wine_loader(identity: &curb_core::verify::BinaryIdentity) -> boo
 
 #[cfg(target_os = "linux")]
 struct ProtonRuleCandidate {
+    rule_id: uuid::Uuid,
     name: String,
     install_dir: String,
     matcher: curb_core::config::ExecutableMatcher,
@@ -709,6 +745,7 @@ fn collect_proton_candidates(guard: &crate::engine::EngineState) -> Vec<ProtonRu
         }
         if let curb_core::config::ExecutableMatcher::SteamGame { install_dir, .. } = &rule.matcher {
             out.push(ProtonRuleCandidate {
+                rule_id: rule.id,
                 name: rule.name.clone(),
                 install_dir: install_dir.clone(),
                 matcher: rule.matcher.clone(),
@@ -727,11 +764,7 @@ fn evaluate_proton_candidates(
     verifier: &dyn curb_core::adaptors::BinaryVerifier,
     pid: Option<u32>,
     candidates: &[ProtonRuleCandidate],
-) -> Option<(
-    String,
-    curb_core::config::NetworkPolicy,
-    curb_core::config::SubprocessPolicy,
-)> {
+) -> Option<crate::engine::ProcessMatch> {
     use std::path::PathBuf;
 
     let pid = pid?;
@@ -746,11 +779,14 @@ fn evaluate_proton_candidates(
                 if cand.matcher.matches(&game_identity)
                     || cand.subprocesses != curb_core::config::SubprocessPolicy::Disabled
                 {
-                    return Some((
-                        format!("{} (Proton)", cand.name),
-                        cand.network.clone(),
-                        cand.subprocesses,
-                    ));
+                    return Some(crate::engine::ProcessMatch {
+                        rule_id: Some(cand.rule_id),
+                        rule_label: format!("{} (Proton)", cand.name),
+                        network: cand.network.clone(),
+                        subprocesses: cand.subprocesses,
+                        is_hash_exact: cand.matcher.is_hash(),
+                        updated_hash_fallback: false,
+                    });
                 }
             }
         }

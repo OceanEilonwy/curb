@@ -5,9 +5,13 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::auth::AuthRecord;
+use crate::cleanup::AdapterDnsBackup;
 use crate::config::Config;
+use crate::db::CurbDb;
 use crate::playtime::UsageLedger;
 use crate::Result;
+
+pub use crate::db::db_path;
 
 /// Default system data directory on Linux (`curb-service` / `sudo curb-cli`).
 pub const LINUX_SYSTEM_DATA_DIR: &str = "/var/lib/curb";
@@ -44,100 +48,78 @@ pub fn pending_invites_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn load_config(data_dir: &Path) -> Result<Config> {
-    let path = config_path(data_dir);
-    if !path.exists() {
-        return Ok(Config::default());
-    }
-    let mut cfg: Config = read_json(&path)?;
-    if cfg.migrate_legacy_rules() {
-        let _ = save_config(data_dir, &cfg);
-    }
-    Ok(cfg)
+    CurbDb::open(data_dir)?.load_config()
 }
 
 pub fn save_config(data_dir: &Path, config: &Config) -> Result<()> {
-    write_json_atomic(&config_path(data_dir), config)
+    CurbDb::open(data_dir)?.save_config(config)?;
+    Ok(())
 }
 
 pub fn load_usage(data_dir: &Path) -> Result<UsageLedger> {
-    let path = usage_path(data_dir);
-    if !path.exists() {
-        return Ok(UsageLedger::default());
-    }
-    Ok(read_json(&path)?)
+    CurbDb::open(data_dir)?.load_usage()
 }
 
 pub fn save_usage(data_dir: &Path, ledger: &UsageLedger) -> Result<()> {
-    let path = usage_path(data_dir);
-    write_json_atomic(&path, ledger)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    CurbDb::open(data_dir)?.save_usage(ledger)?;
     Ok(())
 }
 
 pub fn load_auth(data_dir: &Path) -> Result<Option<AuthRecord>> {
-    let path = auth_path(data_dir);
-    if !path.exists() {
-        return Ok(None);
-    }
-    Ok(Some(read_json(&path)?))
+    CurbDb::open(data_dir)?.load_auth()
 }
 
 pub fn save_auth(data_dir: &Path, record: &AuthRecord) -> Result<()> {
-    let path = auth_path(data_dir);
-    write_json_atomic(&path, record)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    CurbDb::open(data_dir)?.save_auth(record)?;
     Ok(())
 }
 
 pub fn load_sync_config(data_dir: &Path) -> Result<crate::sync::RemoteSyncConfig> {
-    let path = sync_config_path(data_dir);
-    if !path.exists() {
-        let default_name = default_hostname();
-        let cfg = crate::sync::RemoteSyncConfig::new_default(default_name);
-        let _ = save_sync_config(data_dir, &cfg);
+    let db = CurbDb::open(data_dir)?;
+    if let Some(cfg) = db.load_sync_config()? {
         return Ok(cfg);
     }
-    read_json(&path)
+    let default_name = default_hostname();
+    let cfg = crate::sync::RemoteSyncConfig::new_default(default_name);
+    let _ = db.save_sync_config(&cfg);
+    Ok(cfg)
 }
 
 pub fn save_sync_config(data_dir: &Path, cfg: &crate::sync::RemoteSyncConfig) -> Result<()> {
-    let path = sync_config_path(data_dir);
-    write_json_atomic(&path, cfg)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    CurbDb::open(data_dir)?.save_sync_config(cfg)?;
     Ok(())
 }
 
 pub fn load_pending_invites(data_dir: &Path) -> Result<Vec<crate::sync::PendingInviteRecord>> {
-    let path = pending_invites_path(data_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    Ok(read_json(&path)?)
+    CurbDb::open(data_dir)?.load_pending_invites()
 }
 
 pub fn save_pending_invites(
     data_dir: &Path,
     invites: &[crate::sync::PendingInviteRecord],
 ) -> Result<()> {
-    let path = pending_invites_path(data_dir);
-    write_json_atomic(&path, &invites)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    CurbDb::open(data_dir)?.save_pending_invites(invites)
+}
+
+pub fn load_dns_backup(data_dir: &Path) -> Result<Option<Vec<AdapterDnsBackup>>> {
+    CurbDb::open(data_dir)?.load_dns_backup()
+}
+
+pub fn save_dns_backup(data_dir: &Path, backups: &[AdapterDnsBackup]) -> Result<()> {
+    CurbDb::open(data_dir)?.save_dns_backup(backups)?;
+    Ok(())
+}
+
+pub fn clear_dns_backup(data_dir: &Path) -> Result<()> {
+    CurbDb::open(data_dir)?.clear_dns_backup()
+}
+
+pub fn load_peer_identity_secret(data_dir: &Path) -> Result<Option<String>> {
+    CurbDb::open(data_dir)?.load_peer_identity_secret()
+}
+
+pub fn save_peer_identity_secret(data_dir: &Path, secret_hex: &str) -> Result<()> {
+    CurbDb::open(data_dir)?.save_peer_identity_secret(secret_hex)?;
     Ok(())
 }
 
@@ -149,52 +131,13 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "This PC".into())
 }
 
-fn own_writes() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>
-{
-    static OWN: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>,
-    > = std::sync::OnceLock::new();
-    OWN.get_or_init(Default::default)
-}
-
-fn record_own_write(path: &Path) {
-    if let Ok(m) = fs::metadata(path).and_then(|m| m.modified()) {
-        if let Ok(mut map) = own_writes().lock() {
-            map.insert(path.to_path_buf(), m);
-        }
-    }
-}
-
-/// Returns the file's current modification time (used to seed [`external_change`]).
-pub fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Returns `true` when `path` was modified since `last_seen` by something other than this
-/// process's own [`write_json_atomic`] (e.g. `curb-cli` editing config while the service
-/// is running). Updates `last_seen`.
-pub fn external_change(path: &Path, last_seen: &mut Option<std::time::SystemTime>) -> bool {
-    let Some(m) = file_mtime(path) else {
-        return false;
-    };
-    if *last_seen == Some(m) {
-        return false;
-    }
-    *last_seen = Some(m);
-    own_writes()
-        .lock()
-        .map(|map| map.get(path) != Some(&m))
-        .unwrap_or(true)
-}
-
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = fs::read(path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Writes JSON via a unique temporary sibling file and atomic rename (with brief
-/// retries for transient Windows file locks / AV scanners) so concurrent writers
-/// or crashes never corrupt config files on disk.
+/// retries for transient Windows file locks / AV scanners).
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -206,10 +149,7 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut last_err = None;
     for attempt in 0..10 {
         match fs::rename(&tmp, path) {
-            Ok(()) => {
-                record_own_write(path);
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
                 if attempt < 9 {
@@ -227,28 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn external_change_ignores_own_writes_but_detects_foreign_ones() {
-        let dir = std::env::temp_dir().join(format!("curb_store_ext_{}", uuid::Uuid::new_v4()));
-        let cfg = Config::default();
-        save_config(&dir, &cfg).unwrap();
-        let path = config_path(&dir);
-        let mut seen = file_mtime(&path);
-
-        // Our own write is not an external change.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        save_config(&dir, &cfg).unwrap();
-        assert!(!external_change(&path, &mut seen));
-
-        // A write by "another process" (plain fs::write, not recorded) is.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(&path, fs::read(&path).unwrap()).unwrap();
-        assert!(external_change(&path, &mut seen));
-        assert!(!external_change(&path, &mut seen));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trips_config_atomically() {
+    fn round_trips_config_via_sqlite() {
         let dir = std::env::temp_dir().join(format!("curb_store_{}", uuid::Uuid::new_v4()));
         let mut cfg = Config::default();
         cfg.presets.steam.community_and_workshop = true;

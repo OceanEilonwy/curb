@@ -3,6 +3,8 @@ pub mod adapter_dns;
 #[cfg(windows)]
 pub mod etw;
 #[cfg(windows)]
+pub mod etw_dns;
+#[cfg(windows)]
 pub mod wfp;
 
 #[cfg(windows)]
@@ -18,7 +20,6 @@ mod runtime {
     use chrono::{DateTime, Utc};
     use curb_core::config::NetworkPolicy;
     use curb_core::ipc::BlockedEvent;
-    use curb_core::store::save_config;
     use curb_core::adaptors::BinaryVerifier;
     use curb_core::verify::BinaryIdentity;
     use curb_windows::WindowsBinaryVerifier;
@@ -44,6 +45,7 @@ mod runtime {
 
     use super::adapter_dns::{enable_local_dns_redirect, restore_original_adapter_dns};
     use super::etw::ImageLockTable;
+    use super::etw_dns::{DnsEtwWatcher, HashPidMap};
     use super::wfp::WfpController;
 
     /// How often to re-apply adapter DNS redirection as a periodic safety net.
@@ -122,12 +124,14 @@ mod runtime {
         network: NetworkPolicy,
         ips: Option<Vec<IpAddr>>,
         filter_ids: Vec<u64>,
+        updated_hash_rule: Option<(Uuid, String)>,
     }
 
     struct DesiredGroup {
         exe_path: String,
         network: NetworkPolicy,
         ips: Option<Vec<IpAddr>>,
+        updated_hash_rule: Option<(Uuid, String)>,
     }
 
     struct LoopState {
@@ -137,6 +141,7 @@ mod runtime {
         ncsi_ips: Option<Vec<IpAddr>>,
         locks: ImageLockTable,
         locked_pids: HashSet<u32>,
+        hash_pids: HashPidMap,
         last_event_poll: DateTime<Utc>,
     }
 
@@ -160,7 +165,7 @@ mod runtime {
             let dir = data_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = curb_windows::purge_all_curb_wfp_objects();
-                if curb_core::store::dns_backup_path(&dir).exists() {
+                if curb_core::store::load_dns_backup(&dir).ok().flatten().is_some() {
                     let _ = restore_original_adapter_dns(&dir);
                 }
             })
@@ -192,6 +197,14 @@ mod runtime {
         let _ip_change_sub = IpChangeSubscription::register(engine.dns_refresh_notify.clone());
 
         let service_exe = std::env::current_exe().ok();
+        let hash_pids: HashPidMap = std::sync::Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let _etw_dns_watcher = match DnsEtwWatcher::start(engine.clone(), hash_pids.clone()) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                warn!("Could not start Windows DNS-Client ETW watcher ({e}); hash-rule domain learning disabled");
+                None
+            }
+        };
         let mut st = LoopState {
             groups: HashMap::new(),
             learned_paths: HashSet::new(),
@@ -199,6 +212,7 @@ mod runtime {
             ncsi_ips: None,
             locks: ImageLockTable::default(),
             locked_pids: HashSet::new(),
+            hash_pids,
             last_event_poll: Utc::now(),
         };
 
@@ -584,18 +598,24 @@ mod runtime {
                         rules_updated = true;
                     }
                 }
-                match guard.evaluate_process(Some(ppid), &identity) {
-                    Some((rule_label, network, allow_subprocesses)) => {
+                match guard.evaluate_process_detailed(Some(ppid), &identity) {
+                    Some(m) => {
                         if !prev_tracked.contains_key(&pid) {
                             info!(
-                                "Allowed PID {pid} ({}) via rule '{rule_label}'",
-                                identity.filename
+                                "Allowed PID {pid} ({}) via rule '{}'{}",
+                                identity.filename,
+                                m.rule_label,
+                                if m.updated_hash_fallback {
+                                    " [updated hash fallback]"
+                                } else {
+                                    ""
+                                }
                             );
                         }
                         if locked_now {
                             st.locked_pids.insert(pid);
                         }
-                        if is_admin_protected_path(&identity.path) {
+                        if is_admin_protected_path(&identity.path) && !m.updated_hash_fallback {
                             st.learned_paths.insert(identity.path.clone());
                         }
                         guard.tracked_processes.insert(
@@ -603,9 +623,11 @@ mod runtime {
                             TrackedProcess {
                                 pid,
                                 identity,
-                                rule_label,
-                                network,
-                                allow_subprocesses,
+                                rule_id: m.rule_id,
+                                rule_label: m.rule_label,
+                                network: m.network,
+                                allow_subprocesses: m.subprocesses,
+                                is_hash_exact: m.is_hash_exact,
                                 dynamic_filter_ids: Vec::new(),
                             },
                         );
@@ -626,8 +648,8 @@ mod runtime {
         }
 
         if rules_updated {
-            let guard = engine.state.lock_or_recover();
-            let _ = save_config(&guard.data_dir, &guard.config);
+            let cfg = engine.state.lock_or_recover().config.clone();
+            engine.db_writer.save_config_async(cfg);
         }
 
         // Gather proactive candidate paths ONLY in admin-protected directories
@@ -672,18 +694,37 @@ mod runtime {
         st.learned_paths = active_learned;
 
         // Compute desired per-executable groups and NCSI permit IPs.
-        let (desired, tracked_pids, ncsi_enabled, ncsi_ips) = {
+        let (desired, tracked_pids, active_hash_pids, ncsi_enabled, ncsi_ips) = {
             let guard = engine.state.lock_or_recover();
             let mut pids: Vec<&u32> = guard.tracked_processes.keys().collect();
             pids.sort();
             let mut desired: HashMap<String, DesiredGroup> = HashMap::new();
+            let mut active_hash_pids: HashMap<u32, Uuid> = HashMap::new();
             for pid in pids {
                 let t = &guard.tracked_processes[pid];
+                if t.is_hash_exact {
+                    if let Some(rid) = t.rule_id {
+                        active_hash_pids.insert(*pid, rid);
+                    }
+                }
+                let updated_hash_rule = if !t.is_hash_exact {
+                    t.rule_id.and_then(|rid| {
+                        guard
+                            .config
+                            .rules
+                            .iter()
+                            .find(|r| r.id == rid && r.matcher.is_hash() && !r.matcher.matches(&t.identity))
+                            .map(|_| (rid, t.identity.sha256.clone()))
+                    })
+                } else {
+                    None
+                };
                 let key = t.identity.path.to_ascii_lowercase();
                 desired.entry(key).or_insert_with(|| DesiredGroup {
                     exe_path: t.identity.path.clone(),
                     network: t.network.clone(),
                     ips: guard.allowed_ips_for_network(&t.network),
+                    updated_hash_rule,
                 });
             }
             for (identity, network) in verified_proactive {
@@ -692,16 +733,21 @@ mod runtime {
                     exe_path: identity.path,
                     ips: guard.allowed_ips_for_network(&network),
                     network,
+                    updated_hash_rule: None,
                 });
             }
             let tracked: HashSet<u32> = guard.tracked_processes.keys().copied().collect();
             (
                 desired,
                 tracked,
+                active_hash_pids,
                 guard.config.baseline.ncsi,
                 guard.ncsi_allowed_ips(),
             )
         };
+        if let Ok(mut map) = st.hash_pids.write() {
+            *map = active_hash_pids;
+        }
 
         // Ensure every tracked running PID holds an NTFS image lock, and release exited PIDs.
         for pid in &tracked_pids {
@@ -752,10 +798,11 @@ mod runtime {
 
         // Add or atomically update groups whose policy or resolved IPs changed.
         for (key, d) in desired {
-            let unchanged = st
-                .groups
-                .get(&key)
-                .is_some_and(|g| g.network == d.network && g.ips == d.ips);
+            let unchanged = st.groups.get(&key).is_some_and(|g| {
+                g.network == d.network
+                    && g.ips == d.ips
+                    && g.updated_hash_rule == d.updated_hash_rule
+            });
             if unchanged {
                 continue;
             }
@@ -779,6 +826,7 @@ mod runtime {
                             network: d.network,
                             ips: d.ips,
                             filter_ids: ids,
+                            updated_hash_rule: d.updated_hash_rule,
                         },
                     );
                 }
@@ -814,6 +862,16 @@ mod runtime {
                     .is_some_and(|g| g.ips.is_none())
                 {
                     continue;
+                }
+                // If this drop belongs to an updated hash-verified rule running in
+                // domain-pinned fallback mode, flag it for admin re-approval.
+                if let Some((rule_id, new_sha)) = st
+                    .groups
+                    .get(&key)
+                    .and_then(|g| g.updated_hash_rule.clone())
+                {
+                    let mut guard = engine.state.lock_or_recover();
+                    guard.flag_reapproval_needed(rule_id, new_sha);
                 }
                 let filename = Path::new(&win32_path)
                     .file_name()

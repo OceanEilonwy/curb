@@ -169,6 +169,7 @@ struct AppController {
     last_geometry: Rc<RefCell<Option<SavedWindowGeometry>>>,
 
     snapshot: Option<ServiceSnapshot>,
+    host_env: curb_core::install_check::HostEnvironment,
     local_device_name: RefCell<String>,
     peer_presence: HashMap<String, curb_core::sync::PeerPresence>,
     token: Option<String>,
@@ -187,6 +188,7 @@ struct AppController {
     busy_rules: HashSet<Uuid>,
     deleting_rule: Option<Uuid>,
     allowing_blocked: Option<Uuid>,
+    notified_reapproval_ids: RefCell<HashSet<Uuid>>,
 
     // Picker state
     running_apps: Vec<RunningAppInfo>,
@@ -265,6 +267,7 @@ pub fn create_main_window(
         theme_dark_pref,
         last_geometry,
         snapshot: None,
+        host_env: crate::elevate::inspect_host_environment(),
         local_device_name: RefCell::new("This PC".into()),
         peer_presence: HashMap::new(),
         token: None,
@@ -281,6 +284,7 @@ pub fn create_main_window(
         busy_rules: HashSet::new(),
         deleting_rule: None,
         allowing_blocked: None,
+        notified_reapproval_ids: RefCell::new(HashSet::new()),
         running_apps: Vec::new(),
         steam_games: Vec::new(),
         loading_running: false,
@@ -328,6 +332,8 @@ pub fn create_main_window(
     // Kick off initial snapshot fetch + 3s silent background polling while window is open
     {
         let mut c = ctrl.borrow_mut();
+        c.sync_setup_preflight(true);
+        c.sync_install_health();
         c.refresh_snapshot_opts(false);
         c.poll_timer
             .start(TimerMode::Repeated, Duration::from_secs(3), move || {
@@ -354,6 +360,9 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
     win.on_open_allow_sheet(move || with_controller(gen_id, |c| c.open_allow_sheet()));
 
     // Setup
+    win.on_setup_mode_changed(move |is_full| {
+        with_controller(gen_id, |c| c.sync_setup_preflight(is_full))
+    });
     win.on_setup_full(move || with_controller(gen_id, |c| c.handle_setup_full()));
     win.on_setup_standard(move |pw, cf| {
         with_controller(gen_id, |c| c.handle_setup_standard(pw.into(), cf.into()))
@@ -366,6 +375,9 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
     });
     win.on_setup_finish_admin(move || {
         with_controller(gen_id, |c| c.handle_setup_finish_admin())
+    });
+    win.on_refresh_install_health(move || {
+        with_controller(gen_id, |c| c.handle_refresh_install_health())
     });
 
     // Steam preset
@@ -427,6 +439,7 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
         with_controller(gen_id, |c| c.handle_remove_domain(&id, idx))
     });
     win.on_delete_rule(move |id| with_controller(gen_id, |c| c.handle_delete_rule(&id)));
+    win.on_reapprove_rule(move |id| with_controller(gen_id, |c| c.handle_reapprove_rule(&id)));
     win.on_toggle_global_playtime_limits(move || {
         with_controller(gen_id, |c| c.handle_toggle_global_playtime_limits())
     });
@@ -699,6 +712,7 @@ impl AppController {
         if snap.protection_tier == ProtectionTier::Unconfigured {
             win.set_setup_step(0);
             win.set_screen(1);
+            self.sync_setup_preflight(win.get_setup_choice_full());
             return;
         } else if snap.protection_tier == ProtectionTier::FullService
             && !has_any_admin
@@ -711,6 +725,8 @@ impl AppController {
         } else if win.get_screen() < 2 {
             win.set_screen(2);
         }
+
+        self.sync_install_health();
 
         // Mode visual (treat expired PausedUntil as Enforcing)
         let is_standard = snap.protection_tier == ProtectionTier::StandardUser;
@@ -869,6 +885,30 @@ impl AppController {
         win.set_playtime_limits_enabled(snap.config.playtime_limits_enabled);
         win.set_has_any_playtime_limits(has_any_limits);
 
+        // Track newly flagged hash-verified rules that require re-approval and notify via toast.
+        let reapproval_set: HashSet<Uuid> =
+            snap.reapproval_needed_rule_ids.iter().copied().collect();
+        let newly_flagged_name: Option<String> = {
+            let mut notified = self.notified_reapproval_ids.borrow_mut();
+            notified.retain(|id| reapproval_set.contains(id));
+            let mut first_new = None;
+            for id in &snap.reapproval_needed_rule_ids {
+                if notified.insert(*id) && first_new.is_none() {
+                    if let Some(rule) = snap.config.rules.iter().find(|r| r.id == *id) {
+                        first_new = Some(rule.name.clone());
+                    }
+                }
+            }
+            first_new
+        };
+        if let Some(name) = newly_flagged_name {
+            let gen_id = self.gen_id;
+            let msg = format!("{name} was updated and requires re-approval");
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| c.show_toast(msg));
+            });
+        }
+
         // Rules model
         let rule_items: Vec<RuleItem> = snap
             .config
@@ -1026,6 +1066,8 @@ impl AppController {
                     avatar_color: avatar_color_for(&r.name),
                     enabled: r.enabled,
                     signed: r.matcher.is_signed(),
+                    is_hash: r.matcher.is_hash(),
+                    needs_reapproval: reapproval_set.contains(&r.id),
                     is_steam_game: matches!(r.matcher, ExecutableMatcher::SteamGame { .. }),
                     allow_helpers: r.subprocesses != SubprocessPolicy::Disabled,
                     allow_tcp: r.network.allow_tcp,
@@ -1564,6 +1606,59 @@ impl AppController {
         });
     }
 
+    fn sync_setup_preflight(&self, choice_is_full: bool) {
+        let Some(win) = self.window() else { return };
+        let adv = curb_core::install_check::preflight_advisory(
+            self.host_env.account_privilege,
+            self.host_env.install_scope,
+            choice_is_full,
+        );
+        let sev = match adv.severity {
+            curb_core::install_check::CheckSeverity::Pass => 0,
+            curb_core::install_check::CheckSeverity::Warn => 1,
+            curb_core::install_check::CheckSeverity::Fail => 2,
+        };
+        win.set_setup_preflight_severity(sev);
+        win.set_setup_preflight_title(adv.title.into());
+        win.set_setup_preflight_message(adv.message.into());
+        win.set_setup_preflight_requires_continue(adv.requires_continue_anyway);
+    }
+
+    fn sync_install_health(&self) {
+        let Some(win) = self.window() else { return };
+        let snap = self.snapshot.as_ref();
+        let expected = curb_core::install_check::infer_expected_mode(&self.host_env, snap);
+        let report = curb_core::install_check::evaluate_installation(&self.host_env, snap, expected);
+        let overall = match report.overall_severity() {
+            curb_core::install_check::CheckSeverity::Pass => 0,
+            curb_core::install_check::CheckSeverity::Warn => 1,
+            curb_core::install_check::CheckSeverity::Fail => 2,
+        };
+        let items: Vec<HealthCheckItem> = report
+            .items
+            .into_iter()
+            .map(|item| HealthCheckItem {
+                label: item.label.into(),
+                severity: match item.severity {
+                    curb_core::install_check::CheckSeverity::Pass => 0,
+                    curb_core::install_check::CheckSeverity::Warn => 1,
+                    curb_core::install_check::CheckSeverity::Fail => 2,
+                },
+                detail: item.detail.into(),
+                remediation: item.remediation.unwrap_or_default().into(),
+            })
+            .collect();
+        win.set_health_overall(overall);
+        win.set_health_mode_label(report.expected_mode.display_label().into());
+        win.set_health_items(ModelRc::new(VecModel::from(items)));
+    }
+
+    fn handle_refresh_install_health(&mut self) {
+        self.host_env = crate::elevate::inspect_host_environment();
+        self.sync_install_health();
+        self.show_toast("Installation health updated");
+    }
+
     fn handle_setup_full(&mut self) {
         let Some(win) = self.window() else { return };
         if win.get_setup_busy() {
@@ -1583,6 +1678,7 @@ impl AppController {
                     }
                     match res {
                         Ok(snap) => {
+                            c.host_env = crate::elevate::inspect_host_environment();
                             let needs_admin = !(snap.has_any_admin || snap.password_configured);
                             c.snapshot = Some(snap);
                             if needs_admin {
@@ -1726,6 +1822,7 @@ impl AppController {
                     }
                     match res {
                         Ok((tok, snap)) => {
+                            c.host_env = crate::elevate::inspect_host_environment();
                             c.token = Some(tok);
                             c.snapshot = Some(snap);
                             c.sync_all();
@@ -1936,6 +2033,39 @@ impl AppController {
         });
     }
 
+    fn handle_reapprove_rule(&mut self, id_str: &str) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let Ok(id) = Uuid::parse_str(id_str) else {
+            return;
+        };
+        if self.busy_rules.contains(&id) {
+            return;
+        }
+        self.busy_rules.insert(id);
+        self.sync_all();
+
+        let gen_id = self.gen_id;
+        let backend = self.backend.clone();
+        self.backend.spawn(async move {
+            let res = backend.reapprove_rule(tok, id).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    c.busy_rules.remove(&id);
+                    match res {
+                        Ok(snap) => {
+                            c.snapshot = Some(snap);
+                            c.show_toast("Re-approved updated app");
+                        }
+                        Err(e) => c.show_toast(e),
+                    }
+                    c.sync_all();
+                });
+            });
+        });
+    }
+
     fn open_add_domain_prompt(&mut self, id_str: &str) {
         if self.require_token().is_none() {
             return;
@@ -2131,6 +2261,7 @@ impl AppController {
                     }
                     match res {
                         Ok(snap) => {
+                            c.host_env = crate::elevate::inspect_host_environment();
                             let needs_admin = !(snap.has_any_admin || snap.password_configured);
                             c.snapshot = Some(snap);
                             c.sync_all();

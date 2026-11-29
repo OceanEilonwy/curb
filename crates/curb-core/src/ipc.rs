@@ -128,6 +128,10 @@ pub struct ServiceSnapshot {
     pub playtime_statuses: Vec<crate::playtime::PlaytimeRuleStatus>,
     #[serde(default)]
     pub remote_status: crate::sync::RemoteStatus,
+    /// Rule IDs of hash-verified apps that updated on disk and attempted connections
+    /// outside their previously observed domains (privacy-safe: no domains exposed).
+    #[serde(default)]
+    pub reapproval_needed_rule_ids: Vec<Uuid>,
 }
 
 /// Requests sent from `curb-app` (or `curb-cli`) to `curb-service`.
@@ -187,6 +191,13 @@ pub enum IpcRequest {
     DeleteRule {
         token: String,
         id: Uuid,
+    },
+    /// Re-approves an updated hash-verified rule by updating its stored SHA-256 hash
+    /// to the newly observed binary and clearing its pending re-approval warning.
+    /// Permitted for both local and remote admins.
+    ReapproveRule {
+        token: String,
+        rule_id: Uuid,
     },
     ListPresets,
     DiscoverPresetItems {

@@ -2,7 +2,9 @@ pub mod adaptors;
 pub mod auth;
 pub mod cleanup;
 pub mod config;
+pub mod db;
 pub mod dns;
+pub mod install_check;
 pub mod ipc;
 pub mod playtime;
 pub mod presets;
@@ -20,6 +22,9 @@ pub enum CurbError {
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("Database error: {0}")]
+    Db(#[from] rusqlite::Error),
 
     #[error("Authentication error: {0}")]
     Auth(String),

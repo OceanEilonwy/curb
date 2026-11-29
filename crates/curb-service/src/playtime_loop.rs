@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use curb_core::config::ExecutableMatcher;
 use curb_core::playtime::{PlaytimeChipState, PlaytimeRuleStatus};
-use curb_core::store::save_usage;
 use curb_games::telemetry::TelemetrySampler;
 use curb_games::{resolve_watched_dirs, DetectorRegistry, MatchState};
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 use crate::engine::{LockExt, ServiceEngine};
@@ -31,8 +30,8 @@ pub async fn run_playtime_loop(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    let guard = engine.state.lock_or_recover();
-                    let _ = save_usage(&guard.data_dir, &guard.usage_ledger);
+                    let ledger = engine.state.lock_or_recover().usage_ledger.clone();
+                    let _ = engine.db_writer.save_usage_sync(ledger);
                     break;
                 }
             }
@@ -255,10 +254,8 @@ pub async fn run_playtime_loop(
 
         if persist_now || (any_running_limited && last_persist.elapsed() >= Duration::from_secs(30))
         {
-            let guard = engine.state.lock_or_recover();
-            if let Err(e) = save_usage(&guard.data_dir, &guard.usage_ledger) {
-                warn!("Failed to persist usage.json: {e}");
-            }
+            let ledger = engine.state.lock_or_recover().usage_ledger.clone();
+            engine.db_writer.save_usage_async(ledger);
             last_persist = Instant::now();
         }
 
