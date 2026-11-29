@@ -1,9 +1,9 @@
 use std::fmt;
-use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Canonical, filesystem-safe identifier for an OS user account on this machine.
+/// Canonical identifier for an OS user account on this machine, used as the
+/// tenant key in `curb.db` and for per-user firewall/IPC isolation.
 ///
 /// - Linux: `uid_<numeric_uid>` (e.g. `uid_1000`)
 /// - Windows: `sid_<S-1-5-21-...>` (e.g. `sid_S-1-5-21-3623811015-3361044348-30300820-1013`)
@@ -24,8 +24,8 @@ impl OsUserKey {
         Self(format!("sid_{sanitized}"))
     }
 
-    /// Parses a persisted directory name under `<data_dir>/users/` back into an [`OsUserKey`].
-    pub fn from_dir_name(name: &str) -> Option<Self> {
+    /// Parses a persisted tenant key string back into an [`OsUserKey`].
+    pub fn parse(name: &str) -> Option<Self> {
         if let Some(rest) = name.strip_prefix("uid_") {
             let uid = rest.parse::<u32>().ok()?;
             return Some(Self::linux_uid(uid));
@@ -41,6 +41,11 @@ impl OsUserKey {
             }
         }
         None
+    }
+
+    /// Alias for [`Self::parse`], retained for migrating legacy `<data_dir>/users/<key>/` directories.
+    pub fn from_dir_name(name: &str) -> Option<Self> {
+        Self::parse(name)
     }
 
     pub fn as_str(&self) -> &str {
@@ -67,11 +72,6 @@ impl OsUserKey {
         }
         false
     }
-
-    /// Per-user isolated data directory (`<root_data_dir>/users/<key>`).
-    pub fn user_dir(&self, root_data_dir: &Path) -> PathBuf {
-        root_data_dir.join("users").join(&self.0)
-    }
 }
 
 impl fmt::Display for OsUserKey {
@@ -88,17 +88,52 @@ mod tests {
     fn roundtrips_linux_and_windows_user_keys() {
         let lx = OsUserKey::linux_uid(1000);
         assert_eq!(lx.as_str(), "uid_1000");
+        assert_eq!(lx.to_string(), "uid_1000");
         assert_eq!(lx.linux_uid_value(), Some(1000));
+        assert_eq!(lx.windows_sid_str(), None);
         assert!(lx.is_human_user());
+        assert_eq!(OsUserKey::parse(lx.as_str()), Some(lx.clone()));
         assert_eq!(OsUserKey::from_dir_name(lx.as_str()), Some(lx));
 
         assert!(!OsUserKey::linux_uid(0).is_human_user());
+        assert!(!OsUserKey::linux_uid(999).is_human_user());
+        assert!(!OsUserKey::linux_uid(65534).is_human_user());
 
         let win = OsUserKey::windows_sid("S-1-5-21-123456-7890-1001");
         assert_eq!(win.windows_sid_str(), Some("S-1-5-21-123456-7890-1001"));
+        assert_eq!(win.linux_uid_value(), None);
         assert!(win.is_human_user());
+        assert_eq!(OsUserKey::parse(win.as_str()), Some(win.clone()));
         assert_eq!(OsUserKey::from_dir_name(win.as_str()), Some(win));
 
         assert!(!OsUserKey::windows_sid("S-1-5-18").is_human_user());
+        assert!(!OsUserKey::windows_sid("S-1-5-19").is_human_user());
+        assert!(!OsUserKey::windows_sid("S-1-5-20").is_human_user());
+    }
+
+    #[test]
+    fn rejects_invalid_and_path_traversal_keys() {
+        for bad in [
+            "",
+            "uid_",
+            "uid_abc",
+            "uid_-1",
+            "sid_",
+            "sid_S-1",
+            "sid_not-a-sid",
+            "sid_S-1-5-21-bad!chars",
+            "../uid_1000",
+            "uid_1000/extra",
+            "other_1000",
+        ] {
+            assert_eq!(OsUserKey::parse(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn sanitizes_windows_sid_whitespace_and_disallowed_chars() {
+        let win = OsUserKey::windows_sid("  S-1-5-21-100/..\\200  ");
+        assert_eq!(win.as_str(), "sid_S-1-5-21-100200");
+        assert!(win.is_human_user());
     }
 }

@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::dns::normalize_domain;
 use crate::playtime::UsageLedger;
 use crate::sync::{PendingInviteRecord, RemoteSyncConfig};
+use crate::user::OsUserKey;
 use crate::Result;
 
 /// Default maximum number of observed domains retained per hash-verified rule.
@@ -70,12 +71,24 @@ fn restrict_db_files(db_file: &Path) {
 pub struct CurbDb {
     conn: Connection,
     path: PathBuf,
+    tenant: Option<OsUserKey>,
 }
 
 impl CurbDb {
-    /// Opens (or creates) `<data_dir>/curb.db`, initializes the schema, and
-    /// performs a one-time migration of any legacy `.json` files in `data_dir`.
+    /// Opens (or creates) `<data_dir>/curb.db` for the default (system/fallback) scope,
+    /// initializes the schema, and performs one-time migrations of legacy files.
     pub fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_for_tenant(data_dir, None)
+    }
+
+    /// Opens (or creates) `<data_dir>/curb.db` scoped to an optional OS user tenant.
+    ///
+    /// When `tenant` is `None`, reads and writes use the root/fallback tables
+    /// (`kv_store`, `pending_invites`, `rule_observed_domains`). When `tenant` is
+    /// `Some(user_key)`, reads and writes are strictly isolated by `user_key` inside
+    /// the same single SQLite database (`tenant_kv_store`, `tenant_pending_invites`,
+    /// `tenant_observed_domains`).
+    pub fn open_for_tenant(data_dir: &Path, tenant: Option<OsUserKey>) -> Result<Self> {
         fs::create_dir_all(data_dir)?;
         let path = db_path(data_dir);
         let conn = Connection::open(&path)?;
@@ -108,11 +121,42 @@ impl CurbDb {
                  PRIMARY KEY (rule_id, domain)
              );
              CREATE INDEX IF NOT EXISTS idx_rule_observed_domains_rule_seen
-                 ON rule_observed_domains (rule_id, last_seen DESC);",
+                 ON rule_observed_domains (rule_id, last_seen DESC);
+             CREATE TABLE IF NOT EXISTS tenants (
+                 user_key TEXT PRIMARY KEY,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS tenant_kv_store (
+                 user_key TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value_json TEXT NOT NULL,
+                 revision INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (user_key, key)
+             );
+             CREATE TABLE IF NOT EXISTS tenant_pending_invites (
+                 user_key TEXT NOT NULL,
+                 code TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 PRIMARY KEY (user_key, code)
+             );
+             CREATE TABLE IF NOT EXISTS tenant_observed_domains (
+                 user_key TEXT NOT NULL,
+                 rule_id TEXT NOT NULL,
+                 domain TEXT NOT NULL,
+                 last_seen INTEGER NOT NULL,
+                 PRIMARY KEY (user_key, rule_id, domain)
+             );
+             CREATE INDEX IF NOT EXISTS idx_tenant_observed_domains_user_rule_seen
+                 ON tenant_observed_domains (user_key, rule_id, last_seen DESC);",
         )?;
 
-        let mut db = Self { conn, path };
-        db.migrate_legacy_json_if_needed(data_dir)?;
+        let mut db = Self { conn, path, tenant };
+        if db.tenant.is_none() {
+            db.migrate_legacy_json_if_needed(data_dir)?;
+            db.migrate_legacy_user_dbs_if_needed(data_dir)?;
+        }
         restrict_db_files(&db.path);
         Ok(db)
     }
@@ -121,6 +165,13 @@ impl CurbDb {
     /// DDL or WAL pragmas (safe for unprivileged `curb-cli` read-only queries).
     /// Returns `Ok(None)` if `curb.db` does not exist yet.
     pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
+        Self::open_readonly_for_tenant(data_dir, None)
+    }
+
+    pub fn open_readonly_for_tenant(
+        data_dir: &Path,
+        tenant: Option<OsUserKey>,
+    ) -> Result<Option<Self>> {
         let path = db_path(data_dir);
         if !path.exists() {
             return Ok(None);
@@ -130,11 +181,88 @@ impl CurbDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        Ok(Some(Self { conn, path }))
+        Ok(Some(Self { conn, path, tenant }))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn tenant(&self) -> Option<&OsUserKey> {
+        self.tenant.as_ref()
+    }
+
+    /// Lists all persisted OS-user tenants stored in this database.
+    pub fn list_tenants(&self) -> Result<Vec<OsUserKey>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT user_key FROM tenants ORDER BY created_at ASC, user_key ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row?;
+            if let Some(key) = OsUserKey::parse(&raw) {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Registers `user_key` in the `tenants` table if it does not already exist.
+    ///
+    /// If `tenants` was previously empty and `user_key` is a human OS user, atomically
+    /// copies any existing legacy single-user data (`kv_store` excluding `dns_backup`,
+    /// `pending_invites`, and `rule_observed_domains`) into this tenant's isolated rows.
+    /// Returns `Ok(true)` if legacy single-user rows were copied into this tenant.
+    pub fn ensure_tenant(&mut self, user_key: &OsUserKey) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM tenants WHERE user_key = ?1",
+                params![user_key.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(false);
+        }
+
+        let tenant_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM tenants", [], |row| row.get(0))?;
+        let now = unix_now();
+        tx.execute(
+            "INSERT INTO tenants (user_key, created_at) VALUES (?1, ?2)",
+            params![user_key.as_str(), now],
+        )?;
+
+        let mut migrated = false;
+        if tenant_count == 0 && user_key.is_human_user() {
+            let copied_kv = tx.execute(
+                "INSERT OR IGNORE INTO tenant_kv_store (user_key, key, value_json, revision, updated_at)
+                 SELECT ?1, key, value_json, revision, updated_at
+                 FROM kv_store
+                 WHERE key != ?2",
+                params![user_key.as_str(), KEY_DNS_BACKUP],
+            )?;
+            let copied_invites = tx.execute(
+                "INSERT OR IGNORE INTO tenant_pending_invites (user_key, code, payload_json, expires_at)
+                 SELECT ?1, code, payload_json, expires_at
+                 FROM pending_invites",
+                params![user_key.as_str()],
+            )?;
+            let copied_domains = tx.execute(
+                "INSERT OR IGNORE INTO tenant_observed_domains (user_key, rule_id, domain, last_seen)
+                 SELECT ?1, rule_id, domain, last_seen
+                 FROM rule_observed_domains",
+                params![user_key.as_str()],
+            )?;
+            migrated = (copied_kv + copied_invites + copied_domains) > 0;
+        }
+
+        tx.commit()?;
+        Ok(migrated)
     }
 
     /// Returns SQLite's `PRAGMA data_version`, which increments whenever *another*
@@ -148,35 +276,62 @@ impl CurbDb {
 
     /// Returns the current `revision` counters for `config`, `usage`, and `auth`.
     pub fn tracked_revisions(&self) -> Result<(i64, i64, i64)> {
-        let mut stmt = self.conn.prepare(
-            "SELECT key, revision FROM kv_store WHERE key IN ('config', 'usage', 'auth')",
-        )?;
         let mut cfg = 0i64;
         let mut usage = 0i64;
         let mut auth = 0i64;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        for row in rows.flatten() {
-            match row.0.as_str() {
-                KEY_CONFIG => cfg = row.1,
-                KEY_USAGE => usage = row.1,
-                KEY_AUTH => auth = row.1,
-                _ => {}
+        if let Some(tenant) = &self.tenant {
+            let mut stmt = self.conn.prepare(
+                "SELECT key, revision FROM tenant_kv_store
+                 WHERE user_key = ?1 AND key IN ('config', 'usage', 'auth')",
+            )?;
+            let rows = stmt.query_map(params![tenant.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows.flatten() {
+                match row.0.as_str() {
+                    KEY_CONFIG => cfg = row.1,
+                    KEY_USAGE => usage = row.1,
+                    KEY_AUTH => auth = row.1,
+                    _ => {}
+                }
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT key, revision FROM kv_store WHERE key IN ('config', 'usage', 'auth')",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows.flatten() {
+                match row.0.as_str() {
+                    KEY_CONFIG => cfg = row.1,
+                    KEY_USAGE => usage = row.1,
+                    KEY_AUTH => auth = row.1,
+                    _ => {}
+                }
             }
         }
         Ok((cfg, usage, auth))
     }
 
     fn get_kv<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value_json FROM kv_store WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let raw: Option<String> = if let Some(tenant) = &self.tenant {
+            self.conn
+                .query_row(
+                    "SELECT value_json FROM tenant_kv_store WHERE user_key = ?1 AND key = ?2",
+                    params![tenant.as_str(), key],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT value_json FROM kv_store WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?
+        };
         match raw {
             Some(s) => Ok(Some(serde_json::from_str(&s)?)),
             None => Ok(None),
@@ -186,23 +341,44 @@ impl CurbDb {
     fn set_kv<T: Serialize>(&self, key: &str, value: &T) -> Result<i64> {
         let json = serde_json::to_string(value)?;
         let now = unix_now();
-        let rev: i64 = self.conn.query_row(
-            "INSERT INTO kv_store (key, value_json, revision, updated_at)
-             VALUES (?1, ?2, 1, ?3)
-             ON CONFLICT(key) DO UPDATE SET
-                 value_json = excluded.value_json,
-                 revision = kv_store.revision + 1,
-                 updated_at = excluded.updated_at
-             RETURNING revision",
-            params![key, json, now],
-            |row| row.get(0),
-        )?;
+        let rev: i64 = if let Some(tenant) = &self.tenant {
+            self.conn.query_row(
+                "INSERT INTO tenant_kv_store (user_key, key, value_json, revision, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(user_key, key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     revision = tenant_kv_store.revision + 1,
+                     updated_at = excluded.updated_at
+                 RETURNING revision",
+                params![tenant.as_str(), key, json, now],
+                |row| row.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "INSERT INTO kv_store (key, value_json, revision, updated_at)
+                 VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     revision = kv_store.revision + 1,
+                     updated_at = excluded.updated_at
+                 RETURNING revision",
+                params![key, json, now],
+                |row| row.get(0),
+            )?
+        };
         Ok(rev)
     }
 
     fn delete_kv(&self, key: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM kv_store WHERE key = ?1", params![key])?;
+        if let Some(tenant) = &self.tenant {
+            self.conn.execute(
+                "DELETE FROM tenant_kv_store WHERE user_key = ?1 AND key = ?2",
+                params![tenant.as_str(), key],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM kv_store WHERE key = ?1", params![key])?;
+        }
         Ok(())
     }
 
@@ -275,31 +451,62 @@ impl CurbDb {
     }
 
     pub fn load_pending_invites(&self) -> Result<Vec<PendingInviteRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT payload_json FROM pending_invites")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
-        for row in rows {
-            let raw = row?;
-            if let Ok(rec) = serde_json::from_str::<PendingInviteRecord>(&raw) {
-                out.push(rec);
+        if let Some(tenant) = &self.tenant {
+            let mut stmt = self.conn.prepare(
+                "SELECT payload_json FROM tenant_pending_invites WHERE user_key = ?1",
+            )?;
+            let rows = stmt.query_map(params![tenant.as_str()], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                if let Ok(rec) = serde_json::from_str::<PendingInviteRecord>(&raw) {
+                    out.push(rec);
+                }
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT payload_json FROM pending_invites")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                if let Ok(rec) = serde_json::from_str::<PendingInviteRecord>(&raw) {
+                    out.push(rec);
+                }
             }
         }
         Ok(out)
     }
 
     pub fn save_pending_invites(&mut self, invites: &[PendingInviteRecord]) -> Result<()> {
+        let tenant_key = self.tenant.as_ref().map(|t| t.as_str().to_string());
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM pending_invites", [])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO pending_invites (code, payload_json, expires_at)
-                 VALUES (?1, ?2, ?3)",
+        if let Some(uk) = tenant_key {
+            tx.execute(
+                "DELETE FROM tenant_pending_invites WHERE user_key = ?1",
+                params![uk],
             )?;
-            for inv in invites {
-                let json = serde_json::to_string(inv)?;
-                stmt.execute(params![inv.code, json, inv.expires_at.timestamp()])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO tenant_pending_invites (user_key, code, payload_json, expires_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for inv in invites {
+                    let json = serde_json::to_string(inv)?;
+                    stmt.execute(params![uk, inv.code, json, inv.expires_at.timestamp()])?;
+                }
+            }
+        } else {
+            tx.execute("DELETE FROM pending_invites", [])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO pending_invites (code, payload_json, expires_at)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                for inv in invites {
+                    let json = serde_json::to_string(inv)?;
+                    stmt.execute(params![inv.code, json, inv.expires_at.timestamp()])?;
+                }
             }
         }
         tx.commit()?;
@@ -318,65 +525,126 @@ impl CurbDb {
             return Ok(());
         }
         let rule_str = rule_id.to_string();
+        let tenant_key = self.tenant.as_ref().map(|t| t.as_str().to_string());
         let now = unix_now();
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO rule_observed_domains (rule_id, domain, last_seen)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(rule_id, domain) DO UPDATE SET last_seen = excluded.last_seen",
-            )?;
-            for raw in domains {
-                let d = normalize_domain(raw);
-                if d.is_empty() {
-                    continue;
+        if let Some(uk) = tenant_key {
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO tenant_observed_domains (user_key, rule_id, domain, last_seen)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(user_key, rule_id, domain) DO UPDATE SET last_seen = excluded.last_seen",
+                )?;
+                for raw in domains {
+                    let d = normalize_domain(raw);
+                    if d.is_empty() {
+                        continue;
+                    }
+                    stmt.execute(params![uk, rule_str, d, now])?;
                 }
-                stmt.execute(params![rule_str, d, now])?;
             }
+            tx.execute(
+                "DELETE FROM tenant_observed_domains
+                 WHERE user_key = ?1
+                   AND rule_id = ?2
+                   AND domain NOT IN (
+                       SELECT domain FROM tenant_observed_domains
+                       WHERE user_key = ?1 AND rule_id = ?2
+                       ORDER BY last_seen DESC
+                       LIMIT ?3
+                   )",
+                params![uk, rule_str, max_per_rule as i64],
+            )?;
+        } else {
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO rule_observed_domains (rule_id, domain, last_seen)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(rule_id, domain) DO UPDATE SET last_seen = excluded.last_seen",
+                )?;
+                for raw in domains {
+                    let d = normalize_domain(raw);
+                    if d.is_empty() {
+                        continue;
+                    }
+                    stmt.execute(params![rule_str, d, now])?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM rule_observed_domains
+                 WHERE rule_id = ?1
+                   AND domain NOT IN (
+                       SELECT domain FROM rule_observed_domains
+                       WHERE rule_id = ?1
+                       ORDER BY last_seen DESC
+                       LIMIT ?2
+                   )",
+                params![rule_str, max_per_rule as i64],
+            )?;
         }
-        tx.execute(
-            "DELETE FROM rule_observed_domains
-             WHERE rule_id = ?1
-               AND domain NOT IN (
-                   SELECT domain FROM rule_observed_domains
-                   WHERE rule_id = ?1
-                   ORDER BY last_seen DESC
-                   LIMIT ?2
-               )",
-            params![rule_str, max_per_rule as i64],
-        )?;
         tx.commit()?;
         Ok(())
     }
 
     /// Loads all observed domains for a single rule, ordered most-recently-seen first.
     pub fn load_observed_domains(&self, rule_id: Uuid) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT domain FROM rule_observed_domains
-             WHERE rule_id = ?1
-             ORDER BY last_seen DESC",
-        )?;
-        let rows = stmt.query_map(params![rule_id.to_string()], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if let Some(tenant) = &self.tenant {
+            let mut stmt = self.conn.prepare(
+                "SELECT domain FROM tenant_observed_domains
+                 WHERE user_key = ?1 AND rule_id = ?2
+                 ORDER BY last_seen DESC",
+            )?;
+            let rows = stmt.query_map(params![tenant.as_str(), rule_id.to_string()], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT domain FROM rule_observed_domains
+                 WHERE rule_id = ?1
+                 ORDER BY last_seen DESC",
+            )?;
+            let rows = stmt.query_map(params![rule_id.to_string()], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
 
     /// Loads observed domains for every rule into a map keyed by `rule_id`.
     pub fn load_all_observed_domains(&self) -> Result<HashMap<Uuid, HashSet<String>>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT rule_id, domain FROM rule_observed_domains")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
         let mut map: HashMap<Uuid, HashSet<String>> = HashMap::new();
-        for row in rows {
-            let (id_str, domain) = row?;
-            if let Ok(id) = Uuid::parse_str(&id_str) {
-                map.entry(id).or_default().insert(domain);
+        if let Some(tenant) = &self.tenant {
+            let mut stmt = self.conn.prepare(
+                "SELECT rule_id, domain FROM tenant_observed_domains WHERE user_key = ?1",
+            )?;
+            let rows = stmt.query_map(params![tenant.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id_str, domain) = row?;
+                if let Ok(id) = Uuid::parse_str(&id_str) {
+                    map.entry(id).or_default().insert(domain);
+                }
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT rule_id, domain FROM rule_observed_domains")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id_str, domain) = row?;
+                if let Ok(id) = Uuid::parse_str(&id_str) {
+                    map.entry(id).or_default().insert(domain);
+                }
             }
         }
         Ok(map)
@@ -384,10 +652,17 @@ impl CurbDb {
 
     /// Removes all recorded domains for a deleted rule.
     pub fn clear_observed_domains(&self, rule_id: Uuid) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM rule_observed_domains WHERE rule_id = ?1",
-            params![rule_id.to_string()],
-        )?;
+        if let Some(tenant) = &self.tenant {
+            self.conn.execute(
+                "DELETE FROM tenant_observed_domains WHERE user_key = ?1 AND rule_id = ?2",
+                params![tenant.as_str(), rule_id.to_string()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM rule_observed_domains WHERE rule_id = ?1",
+                params![rule_id.to_string()],
+            )?;
+        }
         Ok(())
     }
 
@@ -485,6 +760,154 @@ impl CurbDb {
 
         Ok(())
     }
+
+    /// One-time migration from legacy per-user SQLite files (`<data_dir>/users/<key>/curb.db`)
+    /// into the unified tenant tables inside `<data_dir>/curb.db`.
+    fn migrate_legacy_user_dbs_if_needed(&mut self, data_dir: &Path) -> Result<()> {
+        let already: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'migrated_legacy_user_dbs'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already.as_deref() == Some("1") {
+            return Ok(());
+        }
+
+        let users_dir = data_dir.join("users");
+        let mut migrated_dirs: Vec<PathBuf> = Vec::new();
+
+        if let Ok(entries) = fs::read_dir(&users_dir) {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = unix_now();
+
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let dir_name = entry.file_name();
+                let Some(name_str) = dir_name.to_str() else {
+                    continue;
+                };
+                let Some(user_key) = OsUserKey::from_dir_name(name_str) else {
+                    continue;
+                };
+                let user_dir = entry.path();
+                let legacy_db_file = db_path(&user_dir);
+                if !legacy_db_file.exists() {
+                    continue;
+                }
+                let Ok(legacy_conn) = Connection::open_with_flags(
+                    &legacy_db_file,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else {
+                    continue;
+                };
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO tenants (user_key, created_at) VALUES (?1, ?2)",
+                    params![user_key.as_str(), now],
+                )?;
+
+                if let Ok(mut stmt) = legacy_conn.prepare(
+                    "SELECT key, value_json, revision, updated_at FROM kv_store WHERE key != ?1",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![KEY_DNS_BACKUP], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    }) {
+                        for (k, v, rev, upd) in rows.flatten() {
+                            let _ = tx.execute(
+                                "INSERT OR IGNORE INTO tenant_kv_store (user_key, key, value_json, revision, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![user_key.as_str(), k, v, rev, upd],
+                            );
+                        }
+                    }
+                }
+
+                if let Ok(mut stmt) = legacy_conn
+                    .prepare("SELECT code, payload_json, expires_at FROM pending_invites")
+                {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    }) {
+                        for (code, payload, exp) in rows.flatten() {
+                            let _ = tx.execute(
+                                "INSERT OR IGNORE INTO tenant_pending_invites (user_key, code, payload_json, expires_at)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![user_key.as_str(), code, payload, exp],
+                            );
+                        }
+                    }
+                }
+
+                if let Ok(mut stmt) = legacy_conn
+                    .prepare("SELECT rule_id, domain, last_seen FROM rule_observed_domains")
+                {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    }) {
+                        for (rule_id, domain, last_seen) in rows.flatten() {
+                            let _ = tx.execute(
+                                "INSERT OR IGNORE INTO tenant_observed_domains (user_key, rule_id, domain, last_seen)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![user_key.as_str(), rule_id, domain, last_seen],
+                            );
+                        }
+                    }
+                }
+
+                drop(legacy_conn);
+                migrated_dirs.push(user_dir);
+            }
+
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migrated_legacy_user_dbs', '1')",
+                [],
+            )?;
+            tx.commit()?;
+        } else {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migrated_legacy_user_dbs', '1')",
+                [],
+            )?;
+        }
+
+        for dir in migrated_dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
+        let _ = fs::remove_dir(&users_dir);
+
+        Ok(())
+    }
 }
 
 /// Lock-free atomic snapshot of the latest `kv_store.revision` values written by this
@@ -557,7 +980,11 @@ impl Drop for AsyncDbWriterInner {
 
 impl AsyncDbWriter {
     pub fn spawn(data_dir: PathBuf) -> Result<Self> {
-        let db = CurbDb::open(&data_dir)?;
+        Self::spawn_for_tenant(data_dir, None)
+    }
+
+    pub fn spawn_for_tenant(data_dir: PathBuf, tenant: Option<OsUserKey>) -> Result<Self> {
+        let db = CurbDb::open_for_tenant(&data_dir, tenant)?;
         let (cfg_rev, usage_rev, auth_rev) = db.tracked_revisions().unwrap_or((0, 0, 0));
         let own_revs = Arc::new(OwnWriteRevisions {
             config: AtomicI64::new(cfg_rev),
@@ -822,7 +1249,15 @@ pub struct ExternalChanges {
 
 impl ExternalDbWatcher {
     pub fn open(data_dir: &Path, own_revs: Arc<OwnWriteRevisions>) -> Result<Self> {
-        let reader = CurbDb::open(data_dir)?;
+        Self::open_for_tenant(data_dir, None, own_revs)
+    }
+
+    pub fn open_for_tenant(
+        data_dir: &Path,
+        tenant: Option<OsUserKey>,
+        own_revs: Arc<OwnWriteRevisions>,
+    ) -> Result<Self> {
+        let reader = CurbDb::open_for_tenant(data_dir, tenant)?;
         let last_data_version = reader.data_version().unwrap_or(0);
         let (seen_config, seen_usage, seen_auth) = reader.tracked_revisions().unwrap_or((0, 0, 0));
         Ok(Self {
@@ -961,6 +1396,209 @@ mod tests {
         assert!(!changes.usage);
         assert!(!changes.auth);
         assert_eq!(watcher.poll(), ExternalChanges::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolates_tenant_kv_invites_and_observed_domains_in_single_db() {
+        let dir = std::env::temp_dir().join(format!("curb_db_tenants_{}", Uuid::new_v4()));
+        let alice = OsUserKey::linux_uid(1000);
+        let bob = OsUserKey::linux_uid(1001);
+
+        let mut root_db = CurbDb::open(&dir).unwrap();
+        assert!(root_db.list_tenants().unwrap().is_empty());
+        assert!(!root_db.ensure_tenant(&alice).unwrap());
+        assert!(!root_db.ensure_tenant(&bob).unwrap());
+        assert_eq!(root_db.list_tenants().unwrap(), vec![alice.clone(), bob.clone()]);
+
+        let mut alice_db = CurbDb::open_for_tenant(&dir, Some(alice.clone())).unwrap();
+        let mut bob_db = CurbDb::open_for_tenant(&dir, Some(bob.clone())).unwrap();
+
+        let mut alice_cfg = Config::default();
+        alice_cfg.presence_accounts.xbox_gamertag = Some("AliceTag".into());
+        alice_db.save_config(&alice_cfg).unwrap();
+
+        let mut bob_cfg = Config::default();
+        bob_cfg.presence_accounts.xbox_gamertag = Some("BobTag".into());
+        bob_db.save_config(&bob_cfg).unwrap();
+
+        let rule_id = Uuid::new_v4();
+        alice_db
+            .record_observed_domains(rule_id, &["alice.example.com".into()], 10)
+            .unwrap();
+        bob_db
+            .record_observed_domains(rule_id, &["bob.example.com".into()], 10)
+            .unwrap();
+
+        let invite = PendingInviteRecord {
+            code: "INV-ALICE".into(),
+            kind: crate::sync::InviteKind::FriendAdmin,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            published: true,
+        };
+        alice_db.save_pending_invites(&[invite.clone()]).unwrap();
+
+        assert_eq!(
+            alice_db.load_config().unwrap().presence_accounts.xbox_gamertag.as_deref(),
+            Some("AliceTag")
+        );
+        assert_eq!(
+            bob_db.load_config().unwrap().presence_accounts.xbox_gamertag.as_deref(),
+            Some("BobTag")
+        );
+        assert_eq!(
+            root_db.load_config().unwrap().presence_accounts.xbox_gamertag,
+            None
+        );
+        assert_eq!(
+            alice_db.load_observed_domains(rule_id).unwrap(),
+            vec!["alice.example.com".to_string()]
+        );
+        assert_eq!(
+            bob_db.load_observed_domains(rule_id).unwrap(),
+            vec!["bob.example.com".to_string()]
+        );
+        assert_eq!(alice_db.load_pending_invites().unwrap().len(), 1);
+        assert!(bob_db.load_pending_invites().unwrap().is_empty());
+
+        // No per-user directory or separate DB files should exist on disk.
+        assert!(!dir.join("users").exists());
+        assert!(db_path(&dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_tenant_migrates_legacy_single_user_data_only_to_first_human_user() {
+        let dir = std::env::temp_dir().join(format!("curb_db_legacy_mig_{}", Uuid::new_v4()));
+        let mut root_db = CurbDb::open(&dir).unwrap();
+
+        let mut legacy_cfg = Config::default();
+        legacy_cfg.presence_accounts.steam_id64 = Some(76561198000000123);
+        root_db.save_config(&legacy_cfg).unwrap();
+        root_db
+            .save_dns_backup(&[AdapterDnsBackup {
+                interface_alias: "Ethernet".into(),
+                interface_index: 12,
+                original_servers: vec!["1.1.1.1".into()],
+                v4_static: true,
+                v6_static: false,
+            }])
+            .unwrap();
+        let rule_id = Uuid::new_v4();
+        root_db
+            .record_observed_domains(rule_id, &["legacy.example.com".into()], 10)
+            .unwrap();
+
+        // First human user receives the legacy data (except machine-wide dns_backup).
+        let alice = OsUserKey::linux_uid(1000);
+        assert!(root_db.ensure_tenant(&alice).unwrap());
+        let alice_db = CurbDb::open_for_tenant(&dir, Some(alice.clone())).unwrap();
+        assert_eq!(
+            alice_db.load_config().unwrap().presence_accounts.steam_id64,
+            Some(76561198000000123)
+        );
+        assert_eq!(
+            alice_db.load_observed_domains(rule_id).unwrap(),
+            vec!["legacy.example.com".to_string()]
+        );
+        assert!(alice_db.load_dns_backup().unwrap().is_none());
+
+        // Second human user starts with clean defaults.
+        let bob = OsUserKey::linux_uid(1001);
+        assert!(!root_db.ensure_tenant(&bob).unwrap());
+        let bob_db = CurbDb::open_for_tenant(&dir, Some(bob)).unwrap();
+        assert_eq!(bob_db.load_config().unwrap().presence_accounts.steam_id64, None);
+        assert!(bob_db.load_observed_domains(rule_id).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_user_does_not_receive_legacy_single_user_migration() {
+        let dir = std::env::temp_dir().join(format!("curb_db_sys_user_{}", Uuid::new_v4()));
+        let mut root_db = CurbDb::open(&dir).unwrap();
+        let mut legacy_cfg = Config::default();
+        legacy_cfg.presence_accounts.steam_id64 = Some(76561198000000999);
+        root_db.save_config(&legacy_cfg).unwrap();
+
+        let sys_root = OsUserKey::linux_uid(0);
+        assert!(!root_db.ensure_tenant(&sys_root).unwrap());
+        let sys_db = CurbDb::open_for_tenant(&dir, Some(sys_root)).unwrap();
+        assert_eq!(sys_db.load_config().unwrap().presence_accounts.steam_id64, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_per_user_db_files_into_single_db() {
+        let dir = std::env::temp_dir().join(format!("curb_db_user_dirs_{}", Uuid::new_v4()));
+        let alice = OsUserKey::linux_uid(1000);
+        let legacy_alice_dir = dir.join("users").join(alice.as_str());
+
+        // Create a legacy per-user curb.db under <dir>/users/uid_1000/curb.db.
+        {
+            let mut legacy_db = CurbDb::open(&legacy_alice_dir).unwrap();
+            let mut cfg = Config::default();
+            cfg.presence_accounts.xbox_gamertag = Some("MigratedAlice".into());
+            legacy_db.save_config(&cfg).unwrap();
+            let rid = Uuid::new_v4();
+            legacy_db
+                .record_observed_domains(rid, &["migrated.example.com".into()], 10)
+                .unwrap();
+        }
+
+        // Opening the root DB automatically imports the per-user DB into tenant tables.
+        let root_db = CurbDb::open(&dir).unwrap();
+        assert_eq!(root_db.list_tenants().unwrap(), vec![alice.clone()]);
+        assert!(!dir.join("users").exists());
+
+        let alice_db = CurbDb::open_for_tenant(&dir, Some(alice)).unwrap();
+        assert_eq!(
+            alice_db
+                .load_config()
+                .unwrap()
+                .presence_accounts
+                .xbox_gamertag
+                .as_deref(),
+            Some("MigratedAlice")
+        );
+        assert_eq!(alice_db.load_all_observed_domains().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tenant_async_writer_and_external_watcher_are_scoped_per_tenant() {
+        let dir = std::env::temp_dir().join(format!("curb_db_tenant_watch_{}", Uuid::new_v4()));
+        let alice = OsUserKey::linux_uid(1000);
+        let bob = OsUserKey::linux_uid(1001);
+
+        let alice_writer = AsyncDbWriter::spawn_for_tenant(dir.clone(), Some(alice.clone())).unwrap();
+        let mut alice_watcher =
+            ExternalDbWatcher::open_for_tenant(&dir, Some(alice.clone()), alice_writer.own_revisions())
+                .unwrap();
+
+        // Alice's own write must not trigger external change.
+        let mut cfg = Config::default();
+        cfg.presets.steam.enabled = true;
+        alice_writer.save_config_sync(cfg.clone()).unwrap();
+        assert_eq!(alice_watcher.poll(), ExternalChanges::default());
+
+        // Bob writing to his own tenant must NOT trigger Alice's watcher.
+        let bob_db = CurbDb::open_for_tenant(&dir, Some(bob)).unwrap();
+        bob_db.save_config(&cfg).unwrap();
+        assert_eq!(alice_watcher.poll(), ExternalChanges::default());
+
+        // An external writer updating Alice's tenant MUST trigger Alice's watcher.
+        let foreign_alice = CurbDb::open_for_tenant(&dir, Some(alice)).unwrap();
+        cfg.presets.steam.community_and_workshop = true;
+        foreign_alice.save_config(&cfg).unwrap();
+        let changes = alice_watcher.poll();
+        assert!(changes.config);
+        assert!(!changes.usage);
+        assert!(!changes.auth);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -204,4 +204,31 @@ mod tests {
         });
         assert_eq!(det.detect(&snap).state, MatchState::LobbyOrMenu);
     }
+
+    #[test]
+    fn prefers_xbox_live_over_steam_and_returns_unknown_for_ambiguous_strings() {
+        let mut det = HaloMccDetector::new();
+
+        // When both Xbox Live (InMatch) and Steam (Lobby) are present, Xbox Live wins.
+        let mut snap = PresenceSnapshot::empty(APP_ID_HALO_MCC);
+        snap.xbox_live = Some(XboxLivePresence {
+            rich_presence: Some("Halo 3: Team Slayer on Guardian".into()),
+            ..Default::default()
+        });
+        snap.steam = Some(SteamPresence {
+            rich_presence: Some("Main Menu".into()),
+            ..Default::default()
+        });
+        let res = det.detect(&snap);
+        assert_eq!(res.state, MatchState::InMatch);
+        assert_eq!(res.source, PresenceSource::XboxLivePresence);
+
+        // Unrecognized / generic string should safely return Unknown.
+        snap.xbox_live = Some(XboxLivePresence {
+            rich_presence: Some("Online".into()),
+            ..Default::default()
+        });
+        snap.steam = None;
+        assert_eq!(det.detect(&snap).state, MatchState::Unknown);
+    }
 }

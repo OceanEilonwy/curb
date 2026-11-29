@@ -634,4 +634,85 @@ mod tests {
             Some("Halo 3: Team Slayer on Guardian")
         );
     }
+
+    #[test]
+    fn loginusers_vdf_falls_back_to_first_valid_user_and_ignores_invalid() {
+        let vdf = r#"
+"users"
+{
+    "12345"
+    {
+        "MostRecent" "1"
+    }
+    "76561198000000042"
+    {
+        "MostRecent" "0"
+    }
+}
+"#;
+        assert_eq!(parse_loginusers_vdf(vdf), Some(76561198000000042));
+        assert_eq!(parse_loginusers_vdf(""), None);
+    }
+
+    #[test]
+    fn discovers_local_steam_id64_from_temp_vdf_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "curb_steam_vdf_{}",
+            std::process::id()
+        ));
+        let cfg_dir = dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("loginusers.vdf"),
+            "\"users\"\n{\n\"76561198011112222\"\n{\n\"MostRecent\" \"1\"\n}\n}\n",
+        )
+        .unwrap();
+
+        assert_eq!(discover_local_steam_id64(&dir), Some(76561198011112222));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(discover_local_steam_id64(&dir), None);
+    }
+
+    #[test]
+    fn steam_and_discord_parsers_handle_empty_and_zero_sentinels() {
+        // Miniprofile with no in_game object returns None.
+        assert!(parse_steam_miniprofile_json(r#"{"persona_name":"Player"}"#).is_none());
+        assert!(parse_steam_miniprofile_json(r#"{"in_game":{"name":"  ","rich_presence":""}}"#).is_none());
+
+        // Player summary filters out 0.0.0.0:0 and lobby "0".
+        let summary = r#"{
+            "response": {
+                "players": [{
+                    "gameid": "976730",
+                    "gameserverip": "0.0.0.0:0",
+                    "lobbysteamid": "0"
+                }]
+            }
+        }"#;
+        let parsed = parse_steam_player_summary_json(summary).unwrap();
+        assert_eq!(parsed.app_id, Some(976730));
+        assert_eq!(parsed.game_server_ip, None);
+        assert_eq!(parsed.lobby_steam_id, None);
+        assert!(parse_steam_player_summary_json(r#"{"response":{"players":[]}}"#).is_none());
+
+        // Discord Lanyard ignores non-game activities (type != 0).
+        let non_game = r#"{
+            "success": true,
+            "data": {
+                "activities": [
+                    { "type": 2, "name": "Spotify", "details": "Song" },
+                    { "type": 4, "name": "Custom Status" }
+                ]
+            }
+        }"#;
+        assert!(parse_discord_lanyard_json(non_game).is_none());
+    }
+
+    #[test]
+    fn presence_snapshot_reports_has_any_presence() {
+        let mut snap = PresenceSnapshot::empty(976_730);
+        assert!(!snap.has_any_presence());
+        snap.steam = Some(SteamPresence::default());
+        assert!(snap.has_any_presence());
+    }
 }

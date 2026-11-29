@@ -36,7 +36,7 @@ impl Default for TenantPlaytimeState {
 
 /// Background 2-second loop that tracks active game playtime per OS user, queries each
 /// user's own Steam / Discord / Xbox Live presence for match-aware games, persists each
-/// user's `usage.json`, and notifies firewall reconciliation whenever a game enters or
+/// user's usage ledger to SQLite, and notifies firewall reconciliation whenever a game enters or
 /// exits `Overtime` (internet cut).
 pub async fn run_playtime_loop(
     hub: MultiUserHub,

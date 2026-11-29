@@ -379,11 +379,15 @@ impl WfpController {
         user_sid: Option<&str>,
     ) -> Result<Vec<u64>, String> {
         let app_blob = get_app_id_blob(exe_path)?;
-        // Optional per-user security descriptor (`D:(A;;CC;;;{sid})`) for `FWPM_CONDITION_ALE_USER_ID`.
+        // Optional per-user security descriptor (`O:SYG:SYD:(A;;CC;;;{sid})`) for
+        // `FWPM_CONDITION_ALE_USER_ID`. WFP requires Owner (`O:`) and Group (`G:`) in
+        // addition to the DACL granting `CC` (`FWP_ACTRL_MATCH_FILTER`) to the user SID.
         let mut user_sd_raw: PSECURITY_DESCRIPTOR = PSECURITY_DESCRIPTOR::default();
         let mut user_sd_blob = FWP_BYTE_BLOB::default();
         let user_cond = if let Some(sid) = user_sid {
-            let sddl: Vec<u16> = format!("D:(A;;CC;;;{sid})\0").encode_utf16().collect();
+            let sddl: Vec<u16> = format!("O:SYG:SYD:(A;;CC;;;{sid})\0")
+                .encode_utf16()
+                .collect();
             let mut sd_size: u32 = 0;
             let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -410,7 +414,16 @@ impl WfpController {
                     },
                 })
             } else {
-                None
+                unsafe {
+                    let mut raw = app_blob as *mut std::ffi::c_void;
+                    FwpmFreeMemory0(&mut raw);
+                    if !user_sd_raw.0.is_null() {
+                        let _ = LocalFree(HLOCAL(user_sd_raw.0));
+                    }
+                }
+                return Err(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for SID '{sid}'"
+                ));
             }
         } else {
             None
@@ -1041,8 +1054,21 @@ mod tests {
             .expect("atomically replace with DNS-scoped + Media Router dynamic permit filters");
         assert_eq!(media_router_ids.len(), 8);
 
-        // 4. Clean removal
-        ctrl.remove_dynamic_filters(&media_router_ids);
+        // 4. SID-scoped dynamic app permit (`FWPM_CONDITION_ALE_USER_ID`)
+        let sid_ids = ctrl
+            .replace_app_dynamic_for_user(
+                &media_router_ids,
+                &target_exe,
+                &policy,
+                None,
+                None,
+                Some("S-1-5-18"),
+            )
+            .expect("install SID-scoped dynamic permit filters");
+        assert_eq!(sid_ids.len(), 4);
+
+        // 5. Clean removal
+        ctrl.remove_dynamic_filters(&sid_ids);
         drop(ctrl);
         let _ = curb_windows::purge_all_curb_wfp_objects();
     }

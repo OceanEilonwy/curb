@@ -250,3 +250,67 @@ pub fn steam_root_for_user(owner: &OsUserKey) -> Option<PathBuf> {
 pub fn steam_root_for_user(_owner: &OsUserKey) -> Option<PathBuf> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_game_path_by_install_dir_and_exe_hints_case_insensitively() {
+        let install = Path::new(r"C:\SteamLibrary\steamapps\common\Halo The Master Chief Collection\");
+
+        // Windows backslash path under install dir.
+        assert!(matches_game_path(
+            r"C:\SteamLibrary\steamapps\common\Halo The Master Chief Collection\mcc\binaries\win64\MCC-Win64-Shipping.exe",
+            "",
+            Some(install),
+            &[],
+        ));
+
+        // Sibling directory with shared prefix must NOT match install_dir.
+        assert!(!matches_game_path(
+            r"C:\SteamLibrary\steamapps\common\Halo The Master Chief Collection Tools\tool.exe",
+            "",
+            Some(install),
+            &[],
+        ));
+
+        // Cmdline containing install_dir (e.g. Proton/Wine wrapper).
+        assert!(matches_game_path(
+            "/usr/bin/wine64-preloader",
+            "Z:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\mcclauncher.exe",
+            Some(Path::new("/SteamLibrary/steamapps/common/Halo The Master Chief Collection")),
+            &[],
+        ));
+
+        // Exe hint matching suffix, exact name, or cmdline.
+        assert!(matches_game_path(
+            "/opt/games/MCC-Win64-Shipping.exe",
+            "",
+            None,
+            &["mcc-win64-shipping.exe"],
+        ));
+        assert!(matches_game_path(
+            "mcc-win64-shipping.exe",
+            "",
+            None,
+            &["MCC-Win64-Shipping.exe"],
+        ));
+        assert!(matches_game_path(
+            "/usr/bin/wine",
+            "wine MCC-Win64-Shipping.exe -windowed",
+            None,
+            &["mcc-win64-shipping.exe"],
+        ));
+
+        // Non-matching path and empty hints return false.
+        assert!(!matches_game_path("/usr/bin/firefox", "firefox", None, &["", "halo.exe"]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pid_owner_user_resolves_current_process_uid() {
+        let owner = pid_owner_user(std::process::id()).expect("current process should have owner");
+        assert!(owner.linux_uid_value().is_some());
+    }
+}

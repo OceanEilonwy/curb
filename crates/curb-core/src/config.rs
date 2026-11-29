@@ -800,4 +800,31 @@ mod tests {
             } if p == "Minecraft"
         ));
     }
+
+    #[test]
+    fn presence_accounts_config_roundtrips_and_defaults_on_legacy_json() {
+        // Older Config JSON without `presence_accounts` must still deserialize cleanly.
+        let mut legacy_val = serde_json::to_value(Config::default()).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("presence_accounts");
+        let parsed: Config = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(parsed.presence_accounts, PresenceAccountsConfig::default());
+
+        // Empty PresenceAccountsConfig omits None fields.
+        let empty_json = serde_json::to_string(&PresenceAccountsConfig::default()).unwrap();
+        assert_eq!(empty_json, "{}");
+
+        // Populated PresenceAccountsConfig round-trips losslessly.
+        let populated = PresenceAccountsConfig {
+            steam_id64: Some(76561198012345678),
+            steam_display_name: Some("Spartan117".into()),
+            xbox_xuid: Some("2533274790000001".into()),
+            xbox_gamertag: Some("MasterChief".into()),
+            xbox_refresh_token: Some("refresh-tok".into()),
+            xbox_xsts_token: Some("XBL3.0 x=uhs;tok".into()),
+            xbox_xsts_expires_at: Some("2026-12-01T00:00:00Z".into()),
+        };
+        let encoded = serde_json::to_string(&populated).unwrap();
+        let decoded: PresenceAccountsConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, populated);
+    }
 }

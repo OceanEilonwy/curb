@@ -333,3 +333,27 @@ fn launch_steam_game(app_id: u32) -> io::Result<()> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_profile_state_aliases_case_insensitively() {
+        assert_eq!(parse_profile_state("menu"), Some(ProfileState::Idle));
+        assert_eq!(parse_profile_state("M"), Some(ProfileState::Idle));
+        assert_eq!(parse_profile_state("idle"), Some(ProfileState::Idle));
+        assert_eq!(parse_profile_state("lobby"), Some(ProfileState::Lobby));
+        assert_eq!(parse_profile_state("L"), Some(ProfileState::Lobby));
+        assert_eq!(parse_profile_state("searching"), Some(ProfileState::Searching));
+        assert_eq!(parse_profile_state("search"), Some(ProfileState::Searching));
+        assert_eq!(parse_profile_state("playing"), Some(ProfileState::Playing));
+        assert_eq!(parse_profile_state("p"), Some(ProfileState::Playing));
+        assert_eq!(parse_profile_state("match"), Some(ProfileState::Playing));
+        assert_eq!(parse_profile_state("post"), Some(ProfileState::PostGame));
+        assert_eq!(parse_profile_state("post_game"), Some(ProfileState::PostGame));
+        assert_eq!(parse_profile_state("  PLAYING  "), Some(ProfileState::Playing));
+        assert_eq!(parse_profile_state("unknown"), None);
+        assert_eq!(parse_profile_state(""), None);
+    }
+}

@@ -77,6 +77,7 @@ pub struct TrackedProcess {
 /// Central mutable state shared across IPC, DNS proxy, and enforcement loops.
 pub struct EngineState {
     pub data_dir: PathBuf,
+    pub tenant: Option<curb_core::user::OsUserKey>,
     pub config: Config,
     pub config_version: u64,
     pub auth: Option<AuthRecord>,
@@ -118,7 +119,16 @@ impl EngineState {
         presets: Arc<PresetRegistry>,
         preset_host: Arc<dyn PresetHost>,
     ) -> curb_core::Result<Self> {
-        let db = CurbDb::open(&data_dir)?;
+        Self::load_with_presets_for_tenant(data_dir, None, presets, preset_host)
+    }
+
+    pub fn load_with_presets_for_tenant(
+        data_dir: PathBuf,
+        tenant: Option<curb_core::user::OsUserKey>,
+        presets: Arc<PresetRegistry>,
+        preset_host: Arc<dyn PresetHost>,
+    ) -> curb_core::Result<Self> {
+        let db = CurbDb::open_for_tenant(&data_dir, tenant.clone())?;
         let config = db.load_config()?;
         let auth = db.load_auth()?;
         let usage_ledger = db.load_usage().unwrap_or_default();
@@ -164,6 +174,7 @@ impl EngineState {
         let observed_domains = db.load_all_observed_domains().unwrap_or_default();
         let mut st = Self {
             data_dir,
+            tenant,
             config,
             config_version: 0,
             auth,
@@ -799,12 +810,40 @@ impl ServiceEngine {
         wfp_dns_sync_tx: Arc<tokio::sync::watch::Sender<u64>>,
         wfp_dns_sync_rx: tokio::sync::watch::Receiver<u64>,
     ) -> curb_core::Result<Self> {
-        let engine_state = EngineState::load_with_presets(
+        Self::with_shared_signals_for_tenant(
+            data_dir,
+            None,
+            adaptors,
+            reconcile_notify,
+            dns_refresh_notify,
+            dns_v4_ready,
+            dns_v6_ready,
+            wfp_loop_active,
+            wfp_dns_sync_tx,
+            wfp_dns_sync_rx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_shared_signals_for_tenant(
+        data_dir: PathBuf,
+        tenant: Option<curb_core::user::OsUserKey>,
+        adaptors: curb_core::adaptors::ServiceAdaptors,
+        reconcile_notify: Arc<Notify>,
+        dns_refresh_notify: Arc<Notify>,
+        dns_v4_ready: Arc<AtomicBool>,
+        dns_v6_ready: Arc<AtomicBool>,
+        wfp_loop_active: Arc<AtomicBool>,
+        wfp_dns_sync_tx: Arc<tokio::sync::watch::Sender<u64>>,
+        wfp_dns_sync_rx: tokio::sync::watch::Receiver<u64>,
+    ) -> curb_core::Result<Self> {
+        let engine_state = EngineState::load_with_presets_for_tenant(
             data_dir.clone(),
+            tenant.clone(),
             default_preset_registry(),
             adaptors.preset_host.clone(),
         )?;
-        let db_writer = AsyncDbWriter::spawn(data_dir)?;
+        let db_writer = AsyncDbWriter::spawn_for_tenant(data_dir, tenant)?;
         Ok(Self {
             state: Arc::new(Mutex::new(engine_state)),
             db_writer,
@@ -823,8 +862,11 @@ impl ServiceEngine {
     }
 
     pub fn open_external_watcher(&self) -> curb_core::Result<ExternalDbWatcher> {
-        let data_dir = self.state.lock_or_recover().data_dir.clone();
-        ExternalDbWatcher::open(&data_dir, self.db_writer.own_revisions())
+        let (data_dir, tenant) = {
+            let g = self.state.lock_or_recover();
+            (g.data_dir.clone(), g.tenant.clone())
+        };
+        ExternalDbWatcher::open_for_tenant(&data_dir, tenant, self.db_writer.own_revisions())
     }
 
     pub fn set_relay_status(&self, state: RelayConnectionState, error: Option<String>) {

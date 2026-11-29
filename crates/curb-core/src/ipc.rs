@@ -552,4 +552,33 @@ mod tests {
             other => panic!("expected AddLocalRule, got {other:?}"),
         }
     }
+
+    #[test]
+    fn set_presence_accounts_request_roundtrips_json() {
+        use crate::config::PresenceAccountsConfig;
+
+        let req = IpcRequest::SetPresenceAccounts {
+            token: "tok-123".into(),
+            accounts: PresenceAccountsConfig {
+                steam_id64: Some(76561198012345678),
+                steam_display_name: Some("PlayerOne".into()),
+                xbox_xuid: Some("2533274790000001".into()),
+                xbox_gamertag: Some("Chief".into()),
+                xbox_refresh_token: Some("refresh".into()),
+                xbox_xsts_token: Some("XBL3.0 x=uhs;tok".into()),
+                xbox_xsts_expires_at: Some("2026-12-01T00:00:00Z".into()),
+            },
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""op":"set_presence_accounts""#));
+        let parsed: IpcRequest = serde_json::from_str(&json).unwrap();
+        match parsed {
+            IpcRequest::SetPresenceAccounts { token, accounts } => {
+                assert_eq!(token, "tok-123");
+                assert_eq!(accounts.steam_id64, Some(76561198012345678));
+                assert_eq!(accounts.xbox_gamertag.as_deref(), Some("Chief"));
+            }
+            other => panic!("expected SetPresenceAccounts, got {other:?}"),
+        }
+    }
 }

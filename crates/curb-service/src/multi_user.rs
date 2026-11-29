@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use curb_core::adaptors::ServiceAdaptors;
 use curb_core::config::BaselinePolicy;
+use curb_core::db::CurbDb;
 use curb_core::user::OsUserKey;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -15,8 +16,8 @@ use crate::engine::{LockExt, ServiceEngine};
 
 /// Coordinates strictly isolated per-OS-user [`ServiceEngine`] tenants on the same machine.
 ///
-/// Each OS user (`uid_<N>` on Linux, `sid_<S-1-5-21-...>` on Windows) has their own:
-/// - SQLite database (`<data_dir>/users/<key>/curb.db`)
+/// Each OS user (`uid_<N>` on Linux, `sid_<S-1-5-21-...>` on Windows) has their own
+/// isolated rows inside the single SQLite database (`<data_dir>/curb.db`):
 /// - Curb admin password & session tokens
 /// - Firewall allow-list rules & presets
 /// - Playtime limits & overtime debt ledger
@@ -61,44 +62,28 @@ impl MultiUserHub {
         )?;
 
         let mut loaded = HashMap::new();
-        let users_dir = root_data_dir.join("users");
-        if let Ok(entries) = std::fs::read_dir(&users_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if !ft.is_dir() {
-                    continue;
+        let tenant_keys = CurbDb::open(&root_data_dir)
+            .and_then(|db| db.list_tenants())
+            .unwrap_or_default();
+        for user_key in tenant_keys {
+            match ServiceEngine::with_shared_signals_for_tenant(
+                root_data_dir.clone(),
+                Some(user_key.clone()),
+                adaptors.clone(),
+                reconcile_notify.clone(),
+                dns_refresh_notify.clone(),
+                dns_v4_ready.clone(),
+                dns_v6_ready.clone(),
+                wfp_loop_active.clone(),
+                wfp_dns_sync_tx.clone(),
+                wfp_dns_sync_rx.clone(),
+            ) {
+                Ok(eng) => {
+                    info!("Loaded per-user Curb tenant for {user_key}");
+                    loaded.insert(user_key, eng);
                 }
-                let dir_name = entry.file_name();
-                let Some(name_str) = dir_name.to_str() else {
-                    continue;
-                };
-                let Some(user_key) = OsUserKey::from_dir_name(name_str) else {
-                    continue;
-                };
-                let user_dir = entry.path();
-                match ServiceEngine::with_shared_signals(
-                    user_dir.clone(),
-                    adaptors.clone(),
-                    reconcile_notify.clone(),
-                    dns_refresh_notify.clone(),
-                    dns_v4_ready.clone(),
-                    dns_v6_ready.clone(),
-                    wfp_loop_active.clone(),
-                    wfp_dns_sync_tx.clone(),
-                    wfp_dns_sync_rx.clone(),
-                ) {
-                    Ok(eng) => {
-                        info!("Loaded per-user Curb tenant for {user_key}");
-                        loaded.insert(user_key, eng);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to load Curb tenant for {user_key} at {}: {e}",
-                            user_dir.display()
-                        );
-                    }
+                Err(e) => {
+                    warn!("Failed to load Curb tenant for {user_key}: {e}");
                 }
             }
         }
@@ -131,11 +116,11 @@ impl MultiUserHub {
     }
 
     /// Returns the existing [`ServiceEngine`] for `user_key`, or initializes a new isolated
-    /// per-user tenant under `<root_data_dir>/users/<key>/`.
+    /// per-user tenant inside `<root_data_dir>/curb.db`.
     ///
     /// If this is the very first human user on an upgraded single-user installation that
-    /// has a legacy `<root_data_dir>/curb.db`, the legacy database is copied once into
-    /// their user directory so existing rules, password, and playtime are preserved.
+    /// has legacy root-level rows in `curb.db`, those rows are atomically migrated in SQL
+    /// into their tenant scope so existing rules, password, and playtime are preserved.
     pub fn engine_for_user(&self, user_key: &OsUserKey) -> curb_core::Result<ServiceEngine> {
         if let Ok(guard) = self.tenants.read() {
             if let Some(existing) = guard.get(user_key) {
@@ -148,23 +133,19 @@ impl MultiUserHub {
             return Ok(existing.clone());
         }
 
-        let user_dir = user_key.user_dir(&self.root_data_dir);
-        let _ = std::fs::create_dir_all(&user_dir);
-
-        // Seamless single-user -> multi-user migration for the first human user.
-        let legacy_db = self.root_data_dir.join("curb.db");
-        let target_db = user_dir.join("curb.db");
-        if guard.is_empty() && user_key.is_human_user() && legacy_db.exists() && !target_db.exists()
-        {
-            if std::fs::copy(&legacy_db, &target_db).is_ok() {
-                info!(
-                    "Migrated legacy single-user curb.db into per-user tenant for {user_key}"
-                );
-            }
+        // Flush any pending fallback writes before atomically migrating legacy rows in SQLite.
+        self.fallback_engine.db_writer.flush();
+        let migrated = {
+            let mut db = CurbDb::open(&self.root_data_dir)?;
+            db.ensure_tenant(user_key)?
+        };
+        if migrated {
+            info!("Migrated legacy single-user curb.db data into per-user tenant for {user_key}");
         }
 
-        let eng = ServiceEngine::with_shared_signals(
-            user_dir,
+        let eng = ServiceEngine::with_shared_signals_for_tenant(
+            self.root_data_dir.clone(),
+            Some(user_key.clone()),
             self.adaptors.clone(),
             self.reconcile_notify.clone(),
             self.dns_refresh_notify.clone(),
@@ -387,7 +368,12 @@ mod tests {
         assert_eq!(alice_cfg.presence_accounts.steam_id64, Some(76561198000000001));
         assert_eq!(bob_cfg.presence_accounts.steam_id64, Some(76561198000000002));
 
-        // Verify persistence across hub reload!
+        // Verify persistence across hub reload and that all tenants live in the single curb.db!
+        assert!(!dir.join("users").exists());
+        assert!(dir.join("curb.db").exists());
+
+        drop(eng_alice);
+        drop(eng_bob);
         drop(hub);
         let reloaded = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
         assert_eq!(reloaded.all_tenants().len(), 2);
@@ -414,6 +400,189 @@ mod tests {
                 .xbox_gamertag
                 .as_deref(),
             Some("BobXbox")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aggregates_enforcement_baseline_and_dns_across_tenants() {
+        use curb_core::config::EnforcementMode;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let dir = std::env::temp_dir().join(format!("curb_multiuser_agg_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+        let now = Utc::now();
+
+        let alice = OsUserKey::linux_uid(1000);
+        let bob = OsUserKey::linux_uid(1001);
+
+        // Non-creating lookup returns None for unknown users.
+        assert!(hub.existing_engine_for_user(&alice).is_none());
+
+        // With no tenants yet, hub falls back to fallback_engine (which defaults to Enforcing).
+        assert!(hub.any_enforcing(now));
+        hub.fallback_engine().state.lock_or_recover().config.mode = EnforcementMode::Disabled;
+        assert!(!hub.any_enforcing(now));
+        let fb_baseline = hub.effective_baseline();
+        assert!(fb_baseline.loopback);
+
+        let eng_alice = hub.engine_for_user(&alice).unwrap();
+        let eng_bob = hub.engine_for_user(&bob).unwrap();
+        assert!(hub.existing_engine_for_user(&alice).is_some());
+
+        // Set distinct baselines and enforcement modes per tenant.
+        {
+            let mut g = eng_alice.state.lock_or_recover();
+            g.config.mode = EnforcementMode::Disabled;
+            g.config.presets.steam.enabled = false;
+            g.config.baseline = BaselinePolicy {
+                dhcp: true,
+                loopback: true,
+                ntp: false,
+                ncsi: false,
+            };
+            g.config.rules.push(Rule {
+                id: Uuid::new_v4(),
+                name: "AliceWeb".into(),
+                enabled: true,
+                matcher: ExecutableMatcher::Hash {
+                    sha256: "a".into(),
+                    filename_hint: "alice.exe".into(),
+                },
+                network: NetworkPolicy {
+                    allow_tcp: true,
+                    allow_udp: false,
+                    dns_whitelist: Some(vec!["alice-only.example.com".into()]),
+                },
+                subprocesses: SubprocessPolicy::Disabled,
+                exe_hint: "alice.exe".into(),
+                exe_path: None,
+                playtime_limit: None,
+                created_at: now,
+            });
+        }
+        {
+            let mut g = eng_bob.state.lock_or_recover();
+            g.config.mode = EnforcementMode::Enforcing;
+            g.config.presets.steam.enabled = false;
+            g.config.baseline = BaselinePolicy {
+                dhcp: false,
+                loopback: true,
+                ntp: true,
+                ncsi: true,
+            };
+        }
+
+        // any_enforcing is true because Bob is enforcing.
+        assert!(hub.any_enforcing(now));
+
+        // effective_baseline OR-combines across tenants.
+        let combined = hub.effective_baseline();
+        assert!(combined.dhcp);
+        assert!(combined.loopback);
+        assert!(combined.ntp);
+        assert!(combined.ncsi);
+
+        // DNS query allowed if ANY tenant allows it (when both are enforcing).
+        eng_alice.state.lock_or_recover().config.mode = EnforcementMode::Enforcing;
+        assert!(hub.is_dns_query_allowed("alice-only.example.com"));
+        assert!(!hub.is_dns_query_allowed("blocked.example.com"));
+
+        // DNS resolution propagates CNAMEs and IPs to fallback and every tenant.
+        let ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let ver = hub.record_dns_resolution(
+            "alice-only.example.com",
+            &[("alice-only.example.com".into(), "cdn.example.com".into())],
+            &[ip],
+            300,
+        );
+        assert!(ver.is_some());
+        for eng in [hub.fallback_engine(), &eng_alice, &eng_bob] {
+            let g = eng.state.lock_or_recover();
+            assert!(
+                g.dns_cache
+                    .allowed_ips_for_patterns(&["alice-only.example.com".into()])
+                    .contains(&ip)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_presence_accounts_rejects_unauthenticated_requests() {
+        let dir = std::env::temp_dir().join(format!("curb_multiuser_auth_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+        let alice = OsUserKey::linux_uid(1000);
+        let eng = hub.engine_for_user(&alice).unwrap();
+
+        let _ = eng.handle_request(IpcRequest::Unlock {
+            password: "alice-password-123".into(),
+        });
+
+        let resp = eng.handle_request(IpcRequest::SetPresenceAccounts {
+            token: "invalid-token".into(),
+            accounts: PresenceAccountsConfig {
+                steam_id64: Some(76561198000000001),
+                ..Default::default()
+            },
+        });
+        assert!(matches!(resp, IpcResponse::Error { .. }));
+        assert_eq!(
+            eng.state.lock_or_recover().config.presence_accounts.steam_id64,
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_fallback_config_to_first_human_user_only() {
+        let dir = std::env::temp_dir().join(format!("curb_multiuser_mig_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+
+        // Populate legacy single-user fallback engine.
+        let fb = hub.fallback_engine();
+        let fb_tok = match fb.handle_request(IpcRequest::Unlock {
+            password: "legacy-password-123".into(),
+        }) {
+            IpcResponse::Unlocked { token, .. } => token,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let _ = fb.handle_request(IpcRequest::SetPresenceAccounts {
+            token: fb_tok,
+            accounts: PresenceAccountsConfig {
+                xbox_gamertag: Some("LegacyGamer".into()),
+                ..Default::default()
+            },
+        });
+
+        // First human user inherits the legacy config.
+        let alice = OsUserKey::linux_uid(1000);
+        let eng_alice = hub.engine_for_user(&alice).unwrap();
+        assert_eq!(
+            eng_alice
+                .state
+                .lock_or_recover()
+                .config
+                .presence_accounts
+                .xbox_gamertag
+                .as_deref(),
+            Some("LegacyGamer")
+        );
+
+        // Second human user does NOT inherit legacy config.
+        let bob = OsUserKey::linux_uid(1001);
+        let eng_bob = hub.engine_for_user(&bob).unwrap();
+        assert_eq!(
+            eng_bob
+                .state
+                .lock_or_recover()
+                .config
+                .presence_accounts
+                .xbox_gamertag,
+            None
         );
 
         let _ = std::fs::remove_dir_all(&dir);

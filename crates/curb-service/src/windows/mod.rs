@@ -321,7 +321,7 @@ mod runtime {
                     // connections are never hit by an ALE reauthorization wave against
                     // default-deny when dynamic PERMIT filters are torn down.
                     wfp.clear_persistent_filters();
-                    release_everything(&engine, &mut wfp, &mut st);
+                    release_everything(&hub, &mut wfp, &mut st);
                     match restore_original_adapter_dns(&data_dir) {
                         Ok(()) => true,
                         Err(e) => {
@@ -438,7 +438,7 @@ mod runtime {
             info!("CurbService stopping — restoring adapter DNS and clearing WFP filters");
             tokio::task::block_in_place(|| {
                 wfp.clear_persistent_filters();
-                release_everything(&engine, &mut wfp, &mut st);
+                release_everything(&hub, &mut wfp, &mut st);
                 if let Err(e) = restore_original_adapter_dns(&data_dir) {
                     warn!("Failed to restore adapter DNS on service stop: {e}");
                 }
@@ -560,6 +560,7 @@ mod runtime {
 
         let mut desired: HashMap<String, DesiredGroup> = HashMap::new();
         let mut tracked_pids: HashSet<u32> = HashSet::new();
+        let mut tracked_paths: HashMap<u32, String> = HashMap::new();
         let mut active_hash_pids: HashMap<u32, Uuid> = HashMap::new();
         let mut active_learned: HashSet<String> = HashSet::new();
 
@@ -726,6 +727,7 @@ mod runtime {
             for pid in pids {
                 let t = &guard.tracked_processes[pid];
                 tracked_pids.insert(*pid);
+                tracked_paths.insert(*pid, t.identity.path.clone());
                 if t.is_hash_exact {
                     if let Some(rid) = t.rule_id {
                         active_hash_pids.insert(*pid, rid);
@@ -771,12 +773,8 @@ mod runtime {
         // Ensure every tracked running PID holds an NTFS image lock, and release exited PIDs.
         for pid in &tracked_pids {
             if !st.locked_pids.contains(pid) {
-                let path = {
-                    let guard = engine.state.lock_or_recover();
-                    guard.tracked_processes.get(pid).map(|t| t.identity.path.clone())
-                };
-                if let Some(p) = path {
-                    if st.locks.lock_for_pid(*pid, Path::new(&p)) {
+                if let Some(p) = tracked_paths.get(pid) {
+                    if st.locks.lock_for_pid(*pid, Path::new(p)) {
                         st.locked_pids.insert(*pid);
                     }
                 }
@@ -876,12 +874,11 @@ mod runtime {
                 if remote_ip.is_multicast() {
                     continue;
                 }
-                let key = win32_path.to_ascii_lowercase();
                 // Skip if the app is already in an unrestricted allowed group.
                 if st
                     .groups
-                    .get(&key)
-                    .is_some_and(|g| g.ips.is_none())
+                    .values()
+                    .any(|g| g.exe_path.eq_ignore_ascii_case(&win32_path) && g.ips.is_none())
                 {
                     continue;
                 }
@@ -889,11 +886,14 @@ mod runtime {
                 // domain-pinned fallback mode, flag it for admin re-approval.
                 if let Some((rule_id, new_sha)) = st
                     .groups
-                    .get(&key)
+                    .values()
+                    .find(|g| g.exe_path.eq_ignore_ascii_case(&win32_path))
                     .and_then(|g| g.updated_hash_rule.clone())
                 {
-                    let mut guard = engine.state.lock_or_recover();
-                    guard.flag_reapproval_needed(rule_id, new_sha);
+                    for (_, eng) in &scopes {
+                        let mut guard = eng.state.lock_or_recover();
+                        guard.flag_reapproval_needed(rule_id, new_sha.clone());
+                    }
                 }
                 let filename = Path::new(&win32_path)
                     .file_name()
@@ -924,15 +924,17 @@ mod runtime {
                     .and_then(|i| i.signature)
                     .map(|s| s.subject_cn);
 
-                let mut guard = engine.state.lock_or_recover();
-                let destination = guard
-                    .dns_cache
-                    .domain_for_ip(remote_ip)
-                    .unwrap_or_else(|| format!("{remote_ip}:{remote_port}"));
+                let destination = {
+                    let guard = engine.state.lock_or_recover();
+                    guard
+                        .dns_cache
+                        .domain_for_ip(remote_ip)
+                        .unwrap_or_else(|| format!("{remote_ip}:{remote_port}"))
+                };
                 let is_steam_community = destination
                     .to_ascii_lowercase()
                     .contains("steamcommunity.com");
-                guard.record_blocked_event(BlockedEvent {
+                let event = BlockedEvent {
                     id: Uuid::new_v4(),
                     timestamp: now_utc,
                     app_name: if is_steam_community {
@@ -946,19 +948,29 @@ mod runtime {
                     signed,
                     signer,
                     is_steam_community,
-                });
+                };
+                for (_, eng) in &scopes {
+                    let mut guard = eng.state.lock_or_recover();
+                    guard.record_blocked_event(event.clone());
+                }
             }
         }
 
         // Update active filter count for UI status reporting.
         let total: usize = st.groups.values().map(|g| g.filter_ids.len()).sum::<usize>()
             + st.ncsi_filter_ids.len();
-        let mut guard = engine.state.lock_or_recover();
-        guard.active_wfp_filters = total;
+        engine.state.lock_or_recover().active_wfp_filters = total;
+        for (_, eng) in &scopes {
+            eng.state.lock_or_recover().active_wfp_filters = total;
+        }
         let _ = st.groups.values().map(|g| &g.exe_path).count();
     }
 
-    fn release_everything(engine: &ServiceEngine, wfp: &mut WfpController, st: &mut LoopState) {
+    fn release_everything(
+        hub: &crate::multi_user::MultiUserHub,
+        wfp: &mut WfpController,
+        st: &mut LoopState,
+    ) {
         for (_, g) in st.groups.drain() {
             wfp.remove_dynamic_filters(&g.filter_ids);
         }
@@ -969,9 +981,16 @@ mod runtime {
         for pid in st.locked_pids.drain() {
             st.locks.release_pid(pid);
         }
-        let mut guard = engine.state.lock_or_recover();
-        guard.tracked_processes.clear();
-        guard.active_wfp_filters = 0;
+        {
+            let mut guard = hub.fallback_engine().state.lock_or_recover();
+            guard.tracked_processes.clear();
+            guard.active_wfp_filters = 0;
+        }
+        for (_, eng) in hub.all_tenants() {
+            let mut guard = eng.state.lock_or_recover();
+            guard.tracked_processes.clear();
+            guard.active_wfp_filters = 0;
+        }
     }
 
     fn system32_path(exe: &str) -> PathBuf {

@@ -389,8 +389,11 @@ async fn fetch_steam_persona_name(client: &reqwest::Client, steam_id64: u64) -> 
 }
 
 pub fn extract_steam_id64_from_claimed_id(claimed_id: &str) -> Option<u64> {
-    let last = claimed_id.trim_end_matches('/').rsplit('/').next()?;
-    let id = last.parse::<u64>().ok()?;
+    let trimmed = claimed_id.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://steamcommunity.com/openid/id/")
+        .or_else(|| trimmed.strip_prefix("http://steamcommunity.com/openid/id/"))?;
+    let id = rest.parse::<u64>().ok()?;
     (id > STEAM_ID64_BASE).then_some(id)
 }
 
@@ -603,8 +606,94 @@ mod tests {
     #[test]
     fn checks_xsts_expiry_window() {
         assert!(is_xsts_expired_or_expiring(None));
+        assert!(is_xsts_expired_or_expiring(Some("not-a-timestamp")));
         assert!(is_xsts_expired_or_expiring(Some("2020-01-01T00:00:00Z")));
+        let soon = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+        assert!(is_xsts_expired_or_expiring(Some(&soon)));
         let future = (Utc::now() + chrono::Duration::hours(5)).to_rfc3339();
         assert!(!is_xsts_expired_or_expiring(Some(&future)));
+    }
+
+    #[test]
+    fn url_encode_and_decode_roundtrip_and_handle_edge_cases() {
+        let raw = "hello world+a/b?c=1&d=é";
+        let encoded = url_encode(raw);
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('&'));
+        assert_eq!(url_decode(&encoded), raw);
+
+        // Plus sign decodes as space; malformed percent escapes are preserved literally.
+        assert_eq!(url_decode("a+b%ZZ%2"), "a b%ZZ%2");
+
+        // Query string handles empty segments and valueless keys.
+        let map = parse_query_string("&flag&&key=val%201&");
+        assert_eq!(map.get("flag").map(String::as_str), Some(""));
+        assert_eq!(map.get("key").map(String::as_str), Some("val 1"));
+    }
+
+    #[test]
+    fn extracts_steam_id64_only_from_valid_openid_claimed_ids() {
+        assert_eq!(
+            extract_steam_id64_from_claimed_id("http://steamcommunity.com/openid/id/76561198012345678"),
+            Some(76561198012345678)
+        );
+        assert_eq!(
+            extract_steam_id64_from_claimed_id("https://steamcommunity.com/openid/id/76561198012345678/"),
+            Some(76561198012345678)
+        );
+        assert_eq!(
+            extract_steam_id64_from_claimed_id("https://evil.example/openid/id/76561198012345678"),
+            None
+        );
+        assert_eq!(
+            extract_steam_id64_from_claimed_id("https://steamcommunity.com/openid/id/12345"),
+            None
+        );
+        assert_eq!(
+            extract_steam_id64_from_claimed_id("https://steamcommunity.com/openid/id/notanumber"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn localhost_callback_ignores_favicon_and_parses_callback_query() {
+        let (v4, v6, port) = bind_localhost_callback().await.unwrap();
+        let server = tokio::spawn(async move {
+            wait_for_callback(v4, v6, "TestProvider", "Done!").await
+        });
+
+        // First request: /favicon.ico should be ignored with 404.
+        {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            s.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = vec![0u8; 256];
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("404"));
+        }
+
+        // Second request: actual OAuth callback.
+        {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            s.write_all(
+                b"GET /callback?code=auth123&state=xyz%2B1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("Done!"));
+        }
+
+        let params = server.await.unwrap().unwrap();
+        assert_eq!(params.get("code").map(String::as_str), Some("auth123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("xyz+1"));
     }
 }

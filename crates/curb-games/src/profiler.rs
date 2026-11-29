@@ -267,4 +267,72 @@ mod tests {
         assert!(!rep.can_be_match_aware);
         assert!(rep.verdict.contains("Cannot be made match-aware"));
     }
+
+    #[test]
+    fn profile_analysis_respects_guard_bands_and_rejects_overlapping_signals() {
+        let mut session = ProfileSession::new(976_730, "Halo MCC".into(), 3.0, 3.0);
+        // Sample before any transition defaults to Idle.
+        session.add_sample(0.1, PresenceSnapshot::empty(976_730));
+        assert_eq!(session.samples[0].state, ProfileState::Idle);
+
+        session.record_transition(0.0, ProfileState::Lobby, None);
+        let mut shared = PresenceSnapshot::empty(976_730);
+        shared.steam = Some(SteamPresence {
+            rich_presence: Some("In Game".into()),
+            ..Default::default()
+        });
+        session.add_sample(5.0, shared.clone());
+
+        // Transition to Playing at t=20s (guard band: 17s..23s).
+        session.record_transition(20.0, ProfileState::Playing, None);
+
+        // Distinct Xbox Live presence INSIDE the guard band must be trimmed out!
+        let mut guarded = PresenceSnapshot::empty(976_730);
+        guarded.xbox_live = Some(crate::XboxLivePresence {
+            rich_presence: Some("Halo 3: Team Slayer".into()),
+            ..Default::default()
+        });
+        session.add_sample(21.0, guarded);
+
+        // Outside guard band, only the overlapping Steam string is observed -> not distinct.
+        session.add_sample(25.0, shared);
+
+        let rep = session.analyze();
+        assert!(!rep.can_be_match_aware);
+        assert!(!rep.xbox_live_distinct);
+        assert!(!rep.steam_distinct);
+    }
+
+    #[test]
+    fn profile_analysis_detects_distinct_discord_and_xbox_signals() {
+        let mut session = ProfileSession::new(976_730, "Halo MCC".into(), 0.0, 0.0);
+        session.record_transition(0.0, ProfileState::Lobby, None);
+        let mut lobby = PresenceSnapshot::empty(976_730);
+        lobby.discord = Some(crate::DiscordPresence {
+            details: Some("Menus".into()),
+            ..Default::default()
+        });
+        session.add_sample(2.0, lobby);
+
+        session.record_transition(10.0, ProfileState::Playing, None);
+        let mut play = PresenceSnapshot::empty(976_730);
+        play.discord = Some(crate::DiscordPresence {
+            details: Some("Halo 3".into()),
+            state: Some("In Match".into()),
+            ..Default::default()
+        });
+        play.xbox_live = Some(crate::XboxLivePresence {
+            rich_presence: Some("Team Slayer on Guardian".into()),
+            ..Default::default()
+        });
+        session.add_sample(15.0, play);
+
+        let rep = session.analyze();
+        assert!(rep.can_be_match_aware);
+        assert!(rep.discord_distinct);
+        assert!(rep.xbox_live_distinct);
+        assert!(!rep.steam_distinct);
+        assert!(rep.verdict.contains("Discord Rich Presence"));
+        assert!(rep.verdict.contains("Xbox Live"));
+    }
 }
