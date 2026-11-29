@@ -6,7 +6,7 @@
 # the tag's commit and the first checksum to that commit's GitHub tarball, then builds, checks
 # and attaches the packages to the tag's release. See nodo/README.md.
 pkgname=curb-relay
-version=0.4.23
+version=0.4.24
 revision=1
 _commit=071db0d345daea584f0f82049cf4a2fac12c890c
 _nightly=2026-11-07
@@ -89,7 +89,7 @@ do_configure() {
 
 do_build() {
 	_toolchain_env
-	"${CARGO}" build --release --locked --target "${RUST_TARGET}" -p curb-relay --bin curb-relay
+	"${CARGO}" build --release --target "${RUST_TARGET}" -p curb-relay --bin curb-relay
 }
 
 do_install() {

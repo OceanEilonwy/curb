@@ -923,6 +923,78 @@ mod e2e_tests {
         buf
     }
 
+    #[cfg(target_os = "windows")]
+    fn build_windows_release_zip(version: &str) -> Vec<u8> {
+        let entries: [(&str, Vec<u8>); 4] = [
+            ("curb-app.exe", format!("NEW_CURB_APP_{version}").into_bytes()),
+            ("curb-cli.exe", format!("NEW_CURB_CLI_{version}").into_bytes()),
+            (
+                "curb-service.exe",
+                format!("NEW_CURB_SERVICE_{version}").into_bytes(),
+            ),
+            ("evil.sh", b"#!/bin/sh\necho pwned\n".to_vec()),
+        ];
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, content) in &entries {
+            let local_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let size = content.len() as u32;
+
+            // Local file header (30 bytes + name)
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = 0 (stored)
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused by reader)
+            out.extend_from_slice(&size.to_le_bytes()); // compressed size
+            out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(content);
+
+            // Central directory header (46 bytes + name)
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // method = 0 (stored)
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            cd.extend_from_slice(&size.to_le_bytes()); // compressed size
+            cd.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+
+        // End of central directory (22 bytes)
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
     async fn spawn_mock_github_server(
         state: Arc<Mutex<MockReleaseServerState>>,
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -1010,8 +1082,16 @@ mod e2e_tests {
     #[tokio::test]
     async fn e2e_update_checks_verifies_sha256_replaces_binaries_and_blocks_tampering() {
         let version = "99.0.0";
-        let archive_name = format!("curb-{version}-linux-x86_64.tar.gz");
-        let archive_bytes = build_linux_release_tar_gz(version);
+        #[cfg(target_os = "windows")]
+        let (archive_name, archive_bytes) = (
+            "curb-windows-x64-portable.zip".to_string(),
+            build_windows_release_zip(version),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (archive_name, archive_bytes) = (
+            format!("curb-{version}-linux-x86_64.tar.gz"),
+            build_linux_release_tar_gz(version),
+        );
 
         let state = Arc::new(Mutex::new(MockReleaseServerState {
             tag_name: format!("v{version}"),
@@ -1076,16 +1156,21 @@ mod e2e_tests {
         assert_eq!(updated.latest_version, version);
         assert_eq!(updated.repo, GITHUB_REPO);
 
+        #[cfg(target_os = "windows")]
+        let (app_bin, cli_bin, svc_bin) = ("curb-app.exe", "curb-cli.exe", "curb-service.exe");
+        #[cfg(not(target_os = "windows"))]
+        let (app_bin, cli_bin, svc_bin) = ("curb-app", "curb-cli", "curb-service");
+
         assert_eq!(
-            fs::read(target_dir.join("curb-app")).unwrap(),
+            fs::read(target_dir.join(app_bin)).unwrap(),
             b"NEW_CURB_APP_99.0.0"
         );
         assert_eq!(
-            fs::read(target_dir.join("curb-cli")).unwrap(),
+            fs::read(target_dir.join(cli_bin)).unwrap(),
             b"NEW_CURB_CLI_99.0.0"
         );
         assert_eq!(
-            fs::read(target_dir.join("curb-service")).unwrap(),
+            fs::read(target_dir.join(svc_bin)).unwrap(),
             b"NEW_CURB_SERVICE_99.0.0"
         );
         assert!(!target_dir.join("evil.sh").exists());
