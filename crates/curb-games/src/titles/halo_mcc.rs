@@ -1,67 +1,81 @@
-use crate::signals::SustainedActivityTracker;
-use crate::{FirstClassGameInfo, GameTelemetrySnapshot, MatchDetection, MatchState, MatchStateDetector};
+use crate::{
+    FirstClassGameInfo, MatchDetection, MatchState, MatchStateDetector, PresenceSnapshot,
+    PresenceSource,
+};
 
-/// Steam AppID for Halo: The Master Chief Collection.
-pub const APP_ID_HALO_MCC: u32 = 976730;
+pub const APP_ID_HALO_MCC: u32 = 976_730;
 
-/// Calibration thresholds for Halo: MCC (tunable via `curb-cli profile halo`).
-#[derive(Debug, Clone)]
-pub struct HaloMccThresholds {
-    /// Minimum non-loopback UDP sockets bound by MCC during an active match.
-    pub min_udp_sockets: usize,
-    /// Minimum sustained bytes/sec (network/IO) indicating active dedicated-server gameplay.
-    pub min_bytes_per_sec: u64,
-    /// Minimum UDP packets/sec when packet counters are available.
-    pub min_udp_pps: u64,
-    /// Seconds of sustained signal before entering `InMatch`.
-    pub min_sustain_secs: u64,
-    /// Seconds of idle signal before transitioning `InMatch -> LobbyOrMenu`.
-    pub end_debounce_secs: u64,
-}
+const LOBBY_OR_MENU_KEYWORDS: &[&str] = &[
+    "main menu",
+    "in menus",
+    "in menu",
+    "in lobby",
+    "custom game lobby",
+    "pre-game",
+    "post-game",
+    "carnage report",
+    "matchmaking",
+    "searching for players",
+    "searching for match",
+    "finding players",
+    "loading",
+    "theater",
+    "customization",
+    "options",
+    "idle",
+];
 
-impl Default for HaloMccThresholds {
-    fn default() -> Self {
-        Self {
-            min_udp_sockets: 1,
-            min_bytes_per_sec: 1_500,
-            min_udp_pps: 10,
-            min_sustain_secs: 6,
-            end_debounce_secs: 20,
-        }
-    }
-}
+const IN_MATCH_KEYWORDS: &[&str] = &[
+    "in match",
+    "in game",
+    "playing ",
+    "slayer",
+    "capture the flag",
+    "ctf",
+    "swat",
+    "big team",
+    "btb",
+    "infection",
+    "firefight",
+    "campaign",
+    "forge",
+    "grifball",
+    "king of the hill",
+    "oddball",
+    "territories",
+    "invasion",
+    "action sack",
+    "snipers",
+    "fiesta",
+    "escalation",
+    "spartan ops",
+    " on ",
+];
 
-/// First-class EAC-safe match-state detector for Halo: The Master Chief Collection.
+/// Match-state detector for **Halo: The Master Chief Collection** (Steam AppID `976730`).
 ///
-/// Observes external per-PID UDP dedicated-server flow cadence and optional
-/// `AppData\LocalLow\MCC\Temporary` activity without ever touching game memory.
-pub struct HaloMccDetector {
-    thresholds: HaloMccThresholds,
-    tracker: SustainedActivityTracker,
-    last_temp_mtime: u64,
-}
+/// Uses Xbox Live Presence, Discord Rich Presence, and Steam API / Rich Presence.
+/// Returns `MatchState::Unknown` whenever no confident presence signal is available.
+#[derive(Debug, Default)]
+pub struct HaloMccDetector;
 
 impl HaloMccDetector {
     pub fn new() -> Self {
-        Self::with_thresholds(HaloMccThresholds::default())
+        Self
     }
 
-    pub fn with_thresholds(thresholds: HaloMccThresholds) -> Self {
-        let tracker = SustainedActivityTracker::new(
-            thresholds.min_sustain_secs,
-            thresholds.end_debounce_secs,
-        );
-        Self {
-            thresholds,
-            tracker,
-            last_temp_mtime: 0,
+    fn classify_text(text: &str) -> Option<MatchState> {
+        let lower = text.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
         }
-    }
-}
-
-impl Default for HaloMccDetector {
-    fn default() -> Self {
-        Self::new()
+        if LOBBY_OR_MENU_KEYWORDS.iter().any(|k| lower.contains(k)) {
+            return Some(MatchState::LobbyOrMenu);
+        }
+        if IN_MATCH_KEYWORDS.iter().any(|k| lower.contains(k)) {
+            return Some(MatchState::InMatch);
+        }
+        None
     }
 }
 
@@ -70,70 +84,124 @@ impl MatchStateDetector for HaloMccDetector {
         FirstClassGameInfo {
             app_id: APP_ID_HALO_MCC,
             title: "Halo: The Master Chief Collection",
-            plugin_name: "Halo: MCC Plugin",
-            signal_summary: "Azure UDP match flow + MCC Temporary film activity (EAC-safe)",
+            plugin_name: "Halo MCC (Steam / Discord / Xbox Live)",
+            signal_summary: "Xbox Live Presence, Discord Rich Presence, and Steam Rich Presence",
             default_max_overtime_minutes: 30,
             exe_hints: &["MCC-Win64-Shipping.exe", "mcclauncher.exe"],
         }
     }
 
-    fn watched_relative_paths(&self) -> &'static [&'static str] {
-        &["AppData/LocalLow/MCC/Temporary", "AppData/LocalLow/MCC/Saved"]
-    }
-
-    fn detect(&mut self, telemetry: &GameTelemetrySnapshot) -> MatchDetection {
-        let udp_count = telemetry.non_loopback_udp_count();
-        let bps = telemetry.total_bytes_per_sec();
-        let pps = telemetry.udp_packets_per_sec;
-
-        // Check whether MCC's Temporary folder saw recent writes (active Theater film recording).
-        let newest_temp_mtime = telemetry
-            .file_activities
-            .iter()
-            .filter(|f| f.path.to_ascii_lowercase().contains("temporary"))
-            .map(|f| f.modified_epoch_secs)
-            .max()
-            .unwrap_or(0);
-        let temp_recently_active = newest_temp_mtime > self.last_temp_mtime
-            && telemetry.timestamp_utc.timestamp().unsigned_abs().saturating_sub(newest_temp_mtime) <= 15;
-        if newest_temp_mtime > self.last_temp_mtime {
-            self.last_temp_mtime = newest_temp_mtime;
+    fn detect(&mut self, presence: &PresenceSnapshot) -> MatchDetection {
+        // 1. Xbox Live Presence (most detailed for Halo MCC).
+        if let Some(xbox) = &presence.xbox_live {
+            if let Some(rp) = &xbox.rich_presence {
+                if let Some(state) = Self::classify_text(rp) {
+                    return MatchDetection {
+                        state,
+                        source: PresenceSource::XboxLivePresence,
+                        reason: format!("Xbox Live: \"{rp}\""),
+                        end_debounce_secs: 10,
+                    };
+                }
+            }
         }
 
-        let udp_flow_active = udp_count >= self.thresholds.min_udp_sockets
-            && (pps >= self.thresholds.min_udp_pps || bps >= self.thresholds.min_bytes_per_sec);
+        // 2. Discord Rich Presence (details + state).
+        if let Some(discord) = &presence.discord {
+            let combined = match (&discord.details, &discord.state) {
+                (Some(d), Some(s)) => format!("{d} — {s}"),
+                (Some(d), None) => d.clone(),
+                (None, Some(s)) => s.clone(),
+                (None, None) => String::new(),
+            };
+            if let Some(state) = Self::classify_text(&combined) {
+                return MatchDetection {
+                    state,
+                    source: PresenceSource::DiscordRichPresence,
+                    reason: format!("Discord: \"{combined}\""),
+                    end_debounce_secs: 10,
+                };
+            }
+        }
 
-        let signal_active = udp_flow_active || (udp_count >= 1 && temp_recently_active);
-        let state = self.tracker.update(signal_active, telemetry.timestamp_utc);
-
-        let reason = match state {
-            MatchState::InMatch => format!(
-                "InMatch · {} UDP socket(s), {:.1} KB/s{}",
-                udp_count,
-                bps as f64 / 1024.0,
-                if pps > 0 {
-                    format!(", {pps} pkt/s")
-                } else {
-                    String::new()
+        // 3. Steam Rich Presence / dedicated game server IP.
+        if let Some(steam) = &presence.steam {
+            if let Some(rp) = &steam.rich_presence {
+                if let Some(state) = Self::classify_text(rp) {
+                    return MatchDetection {
+                        state,
+                        source: PresenceSource::SteamRichPresence,
+                        reason: format!("Steam: \"{rp}\""),
+                        end_debounce_secs: 10,
+                    };
                 }
-            ),
-            MatchState::LobbyOrMenu => format!(
-                "LobbyOrMenu · {} UDP socket(s), {:.1} KB/s",
-                udp_count,
-                bps as f64 / 1024.0
-            ),
-            MatchState::Unknown => "Unknown".into(),
-        };
+            }
+            if let Some(ip) = &steam.game_server_ip {
+                if !ip.is_empty() {
+                    return MatchDetection {
+                        state: MatchState::InMatch,
+                        source: PresenceSource::SteamGameServer,
+                        reason: format!("Steam server: {ip}"),
+                        end_debounce_secs: 10,
+                    };
+                }
+            }
+        }
 
         MatchDetection {
-            state,
-            reason,
-            end_debounce_secs: self.thresholds.end_debounce_secs,
+            state: MatchState::Unknown,
+            source: PresenceSource::None,
+            reason: "No confident Steam / Discord / Xbox Live match status".into(),
+            end_debounce_secs: 10,
         }
     }
 
-    fn reset(&mut self) {
-        self.tracker.reset();
-        self.last_temp_mtime = 0;
+    fn reset(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DiscordPresence, SteamPresence, XboxLivePresence};
+
+    #[test]
+    fn detects_in_match_and_lobby_from_xbox_live() {
+        let mut det = HaloMccDetector::new();
+
+        let mut snap = PresenceSnapshot::empty(APP_ID_HALO_MCC);
+        snap.xbox_live = Some(XboxLivePresence {
+            title_name: Some("Halo: The Master Chief Collection".into()),
+            rich_presence: Some("Halo 3: Team Slayer on Guardian".into()),
+            ..Default::default()
+        });
+        let res = det.detect(&snap);
+        assert_eq!(res.state, MatchState::InMatch);
+        assert_eq!(res.source, PresenceSource::XboxLivePresence);
+
+        snap.xbox_live.as_mut().unwrap().rich_presence = Some("Main Menu".into());
+        let res = det.detect(&snap);
+        assert_eq!(res.state, MatchState::LobbyOrMenu);
+    }
+
+    #[test]
+    fn detects_from_discord_and_steam_and_returns_unknown_when_missing() {
+        let mut det = HaloMccDetector::new();
+
+        let mut snap = PresenceSnapshot::empty(APP_ID_HALO_MCC);
+        assert_eq!(det.detect(&snap).state, MatchState::Unknown);
+
+        snap.discord = Some(DiscordPresence {
+            details: Some("Halo Reach: Firefight".into()),
+            state: Some("In Match".into()),
+            ..Default::default()
+        });
+        assert_eq!(det.detect(&snap).state, MatchState::InMatch);
+
+        snap.discord = None;
+        snap.steam = Some(SteamPresence {
+            rich_presence: Some("Matchmaking - Searching for Players".into()),
+            ..Default::default()
+        });
+        assert_eq!(det.detect(&snap).state, MatchState::LobbyOrMenu);
     }
 }

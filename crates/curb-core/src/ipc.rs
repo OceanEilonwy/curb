@@ -222,6 +222,11 @@ pub enum IpcRequest {
     ResetAllPlaytimeLimits {
         token: String,
     },
+    /// Save or clear connected Steam / Xbox Live presence accounts.
+    SetPresenceAccounts {
+        token: String,
+        accounts: crate::config::PresenceAccountsConfig,
+    },
     ChangePassword {
         token: String,
         current_password: String,

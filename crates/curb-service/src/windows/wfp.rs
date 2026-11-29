@@ -7,24 +7,28 @@ use std::ptr;
 use curb_core::config::{BaselinePolicy, NetworkPolicy};
 use tracing::{info, warn};
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{FILETIME, HANDLE};
+use windows::Win32::Foundation::{LocalFree, FILETIME, HANDLE, HLOCAL};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmEngineSetOption0, FwpmFilterAdd0, FwpmFilterDeleteById0,
     FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmNetEventCreateEnumHandle0,
     FwpmNetEventDestroyEnumHandle0, FwpmNetEventEnum0, FwpmProviderAdd0, FwpmSubLayerAdd0,
     FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0,
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_PROTOCOL,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-    FWPM_ENGINE_COLLECT_NET_EVENTS, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS,
+    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_DISPLAY_DATA0, FWPM_ENGINE_COLLECT_NET_EVENTS, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
     FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_NET_EVENT0, FWPM_NET_EVENT_ENUM_TEMPLATE0, FWPM_NET_EVENT_TYPE_CLASSIFY_DROP,
     FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
     FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
     FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-    FWP_IP_VERSION_V4, FWP_IP_VERSION_V6, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16,
-    FWP_UINT32, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
+    FWP_IP_VERSION_V4, FWP_IP_VERSION_V6, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
+    FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 
@@ -313,12 +317,35 @@ impl WfpController {
         fixed_remote_port: Option<u16>,
     ) -> Result<Vec<u64>, String> {
         let ports = fixed_remote_port.map(|p| [p]);
-        self.replace_app_dynamic_ports(
+        self.replace_app_dynamic_ports_for_user(
             old_ids,
             exe_path,
             network,
             allowed_ips,
             ports.as_ref().map_or(&[], |p| p.as_slice()),
+            None,
+        )
+    }
+
+    /// Atomically replaces `old_ids` with dynamic `PERMIT` filters for `exe_path`
+    /// scoped to a specific Windows User SID (`FWPM_CONDITION_ALE_USER_ID`) when `user_sid` is `Some`.
+    pub fn replace_app_dynamic_for_user(
+        &self,
+        old_ids: &[u64],
+        exe_path: &Path,
+        network: &NetworkPolicy,
+        allowed_ips: Option<&[IpAddr]>,
+        fixed_remote_port: Option<u16>,
+        user_sid: Option<&str>,
+    ) -> Result<Vec<u64>, String> {
+        let ports = fixed_remote_port.map(|p| [p]);
+        self.replace_app_dynamic_ports_for_user(
+            old_ids,
+            exe_path,
+            network,
+            allowed_ips,
+            ports.as_ref().map_or(&[], |p| p.as_slice()),
+            user_sid,
         )
     }
 
@@ -332,7 +359,63 @@ impl WfpController {
         allowed_ips: Option<&[IpAddr]>,
         fixed_remote_ports: &[u16],
     ) -> Result<Vec<u64>, String> {
+        self.replace_app_dynamic_ports_for_user(
+            old_ids,
+            exe_path,
+            network,
+            allowed_ips,
+            fixed_remote_ports,
+            None,
+        )
+    }
+
+    fn replace_app_dynamic_ports_for_user(
+        &self,
+        old_ids: &[u64],
+        exe_path: &Path,
+        network: &NetworkPolicy,
+        allowed_ips: Option<&[IpAddr]>,
+        fixed_remote_ports: &[u16],
+        user_sid: Option<&str>,
+    ) -> Result<Vec<u64>, String> {
         let app_blob = get_app_id_blob(exe_path)?;
+        // Optional per-user security descriptor (`D:(A;;CC;;;{sid})`) for `FWPM_CONDITION_ALE_USER_ID`.
+        let mut user_sd_raw: PSECURITY_DESCRIPTOR = PSECURITY_DESCRIPTOR::default();
+        let mut user_sd_blob = FWP_BYTE_BLOB::default();
+        let user_cond = if let Some(sid) = user_sid {
+            let sddl: Vec<u16> = format!("D:(A;;CC;;;{sid})\0").encode_utf16().collect();
+            let mut sd_size: u32 = 0;
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut user_sd_raw,
+                    Some(&mut sd_size),
+                )
+            }
+            .is_ok();
+            if ok && !user_sd_raw.0.is_null() && sd_size > 0 {
+                user_sd_blob = FWP_BYTE_BLOB {
+                    size: sd_size,
+                    data: user_sd_raw.0.cast(),
+                };
+                Some(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_ALE_USER_ID,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            sd: &mut user_sd_blob,
+                        },
+                    },
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut protos = Vec::new();
         if network.allow_tcp {
             protos.push(IPPROTO_TCP);
@@ -369,6 +452,9 @@ impl WfpController {
                     match allowed_ips {
                         None => {
                             let mut conds = vec![app_cond, proto_condition(proto)];
+                            if let Some(uc) = user_cond {
+                                conds.push(uc);
+                            }
                             if let Some(port) = fixed_port {
                                 conds.push(remote_port_condition(port));
                             }
@@ -405,6 +491,9 @@ impl WfpController {
                                         };
                                         let mut conds =
                                             vec![app_cond, proto_condition(proto), ip_cond];
+                                        if let Some(uc) = user_cond {
+                                            conds.push(uc);
+                                        }
                                         if let Some(port) = fixed_port {
                                             conds.push(remote_port_condition(port));
                                         }
@@ -436,6 +525,9 @@ impl WfpController {
                                         };
                                         let mut conds =
                                             vec![app_cond, proto_condition(proto), ip_cond];
+                                        if let Some(uc) = user_cond {
+                                            conds.push(uc);
+                                        }
                                         if let Some(port) = fixed_port {
                                             conds.push(remote_port_condition(port));
                                         }
@@ -554,6 +646,9 @@ impl WfpController {
         unsafe {
             let mut raw = app_blob as *mut std::ffi::c_void;
             FwpmFreeMemory0(&mut raw);
+            if !user_sd_raw.0.is_null() {
+                let _ = LocalFree(HLOCAL(user_sd_raw.0));
+            }
         }
 
         tx_res?;

@@ -11,6 +11,7 @@ curb-core = { path = "../curb-core" }
 curb-games = { path = "../curb-games" }
 curb-preset-steam = { path = "../presets/steam" }
 serde_json.workspace = true
+tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 curb-windows = { path = "../adaptors/windows" }

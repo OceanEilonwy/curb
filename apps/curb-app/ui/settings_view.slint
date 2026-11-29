@@ -46,7 +46,19 @@ export component SettingsView inherits CurbScrollView {
     in property <[HealthCheckItem]> health-items: [];
     in-out property <bool> health-expanded: false;
 
+    // Connected Gaming Accounts (Xbox Live & Steam)
+    in property <bool> xbox-connected: false;
+    in property <string> xbox-label: "Not connected";
+    in property <bool> xbox-busy: false;
+    in property <bool> steam-connected: false;
+    in property <string> steam-label: "Auto-detected";
+    in property <bool> steam-busy: false;
+
     callback refresh-install-health();
+    callback connect-xbox-live();
+    callback disconnect-xbox-live();
+    callback connect-steam();
+    callback disconnect-steam();
     callback require-unlock();
     callback upgrade-to-full();
     callback uninstall-service();
@@ -151,6 +163,202 @@ export component SettingsView inherits CurbScrollView {
                     enabled: !root.upgrading;
                     mouse-cursor: root.upgrading ? default : pointer;
                     clicked => { root.upgrade-to-full(); }
+                }
+            }
+        }
+    }
+
+    // Connected Gaming Accounts (Match-Aware Playtime)
+    if !root.is-managing-remote: Rectangle {
+        border-radius: 12px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 12px;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Connected Accounts";
+                    color: Theme.text;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Helps Curb tell when you are in a live match so it waits for your game to finish";
+                    color: Theme.text-sec;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+
+            // Xbox Live row
+            HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: "Xbox Live";
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.xbox-label;
+                        color: root.xbox-connected ? Theme.green-text : Theme.text-sec;
+                        font-size: 11.5px;
+                    }
+                }
+
+                if !root.xbox-connected: Rectangle {
+                    horizontal-stretch: 0;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: xbox-con-ta.has-hover && !root.xbox-busy ? Theme.accent-hover : Theme.accent;
+                    opacity: root.xbox-busy ? 0.65 : 1.0;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 5px;
+                        cross-axis-alignment: center;
+                        if root.xbox-busy: LoadingDots {
+                            color: #ffffff;
+                            dot-size: 3.5px;
+                        }
+                        Text {
+                            text: root.xbox-busy ? "Signing in…" : "Connect Xbox Live";
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    xbox-con-ta := TouchArea {
+                        enabled: !root.xbox-busy;
+                        mouse-cursor: root.xbox-busy ? default : pointer;
+                        clicked => { root.connect-xbox-live(); }
+                    }
+                }
+
+                if root.xbox-connected: Rectangle {
+                    horizontal-stretch: 0;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: xbox-dis-ta.has-hover ? Theme.sub : transparent;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: "Disconnect";
+                            color: Theme.text-sec;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    xbox-dis-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.disconnect-xbox-live(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            // Steam row
+            HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: "Steam";
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.steam-label;
+                        color: root.steam-connected ? Theme.green-text : Theme.text-sec;
+                        font-size: 11.5px;
+                    }
+                }
+
+                if !root.steam-connected: Rectangle {
+                    horizontal-stretch: 0;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: steam-con-ta.has-hover && !root.steam-busy ? Theme.accent-hover : Theme.accent;
+                    opacity: root.steam-busy ? 0.65 : 1.0;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 5px;
+                        cross-axis-alignment: center;
+                        if root.steam-busy: LoadingDots {
+                            color: #ffffff;
+                            dot-size: 3.5px;
+                        }
+                        Text {
+                            text: root.steam-busy ? "Signing in…" : "Connect Steam";
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    steam-con-ta := TouchArea {
+                        enabled: !root.steam-busy;
+                        mouse-cursor: root.steam-busy ? default : pointer;
+                        clicked => { root.connect-steam(); }
+                    }
+                }
+
+                if root.steam-connected: Rectangle {
+                    horizontal-stretch: 0;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: steam-dis-ta.has-hover ? Theme.sub : transparent;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: "Disconnect";
+                            color: Theme.text-sec;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    steam-dis-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.disconnect-steam(); }
+                    }
                 }
             }
         }

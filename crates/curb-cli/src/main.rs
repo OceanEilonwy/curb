@@ -355,7 +355,7 @@ fn main() {
                     println!(
                         " - {} [{}] : {}/{} min left today{}",
                         rule.name,
-                        if fc { "Match-aware" } else { "Timer-only" },
+                        if fc { "Match-aware" } else { "Overtime debt" },
                         rem / 60,
                         daily / 60,
                         if exempt { " (Exempt today)" } else { "" }

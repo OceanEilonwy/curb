@@ -773,26 +773,51 @@ impl ServiceEngine {
         data_dir: PathBuf,
         adaptors: curb_core::adaptors::ServiceAdaptors,
     ) -> curb_core::Result<Self> {
+        let (wfp_dns_sync_tx, wfp_dns_sync_rx) = tokio::sync::watch::channel(0u64);
+        Self::with_shared_signals(
+            data_dir,
+            adaptors,
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(wfp_dns_sync_tx),
+            wfp_dns_sync_rx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_shared_signals(
+        data_dir: PathBuf,
+        adaptors: curb_core::adaptors::ServiceAdaptors,
+        reconcile_notify: Arc<Notify>,
+        dns_refresh_notify: Arc<Notify>,
+        dns_v4_ready: Arc<AtomicBool>,
+        dns_v6_ready: Arc<AtomicBool>,
+        wfp_loop_active: Arc<AtomicBool>,
+        wfp_dns_sync_tx: Arc<tokio::sync::watch::Sender<u64>>,
+        wfp_dns_sync_rx: tokio::sync::watch::Receiver<u64>,
+    ) -> curb_core::Result<Self> {
         let engine_state = EngineState::load_with_presets(
             data_dir.clone(),
             default_preset_registry(),
             adaptors.preset_host.clone(),
         )?;
         let db_writer = AsyncDbWriter::spawn(data_dir)?;
-        let (wfp_dns_sync_tx, wfp_dns_sync_rx) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             state: Arc::new(Mutex::new(engine_state)),
             db_writer,
             adaptors,
-            reconcile_notify: Arc::new(Notify::new()),
-            dns_refresh_notify: Arc::new(Notify::new()),
+            reconcile_notify,
+            dns_refresh_notify,
             relay_notify: Arc::new(Notify::new()),
             auth_lock: Arc::new(Mutex::new(())),
             persist_lock: Arc::new(Mutex::new(())),
-            dns_v4_ready: Arc::new(AtomicBool::new(false)),
-            dns_v6_ready: Arc::new(AtomicBool::new(false)),
-            wfp_loop_active: Arc::new(AtomicBool::new(false)),
-            wfp_dns_sync_tx: Arc::new(wfp_dns_sync_tx),
+            dns_v4_ready,
+            dns_v6_ready,
+            wfp_loop_active,
+            wfp_dns_sync_tx,
             wfp_dns_sync_rx,
         })
     }
@@ -1223,6 +1248,12 @@ impl ServiceEngine {
             IpcRequest::SetPlaytimeLimitsEnabled { token, enabled } => {
                 self.mutate_config(&token, |cfg| {
                     cfg.playtime_limits_enabled = enabled;
+                })
+            }
+
+            IpcRequest::SetPresenceAccounts { token, accounts } => {
+                self.mutate_config(&token, |cfg| {
+                    cfg.presence_accounts = accounts;
                 })
             }
 

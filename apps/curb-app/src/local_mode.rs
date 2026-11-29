@@ -396,6 +396,9 @@ impl LocalStandardRuntime {
             IpcRequest::SetPlaytimeLimitsEnabled { token, enabled } => {
                 self.mutate(&token, |cfg| cfg.playtime_limits_enabled = enabled)
             }
+            IpcRequest::SetPresenceAccounts { token, accounts } => {
+                self.mutate(&token, |cfg| cfg.presence_accounts = accounts)
+            }
             IpcRequest::ResetPlaytimeLimit { token, .. }
             | IpcRequest::ResetAllPlaytimeLimits { token } => self.mutate(&token, |_| {}),
             IpcRequest::ChangePassword {

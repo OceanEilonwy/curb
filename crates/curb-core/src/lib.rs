@@ -11,6 +11,7 @@ pub mod presets;
 pub mod steam;
 pub mod store;
 pub mod sync;
+pub mod user;
 pub mod verify;
 
 use thiserror::Error;

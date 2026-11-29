@@ -121,6 +121,7 @@ mod runtime {
     /// duplicate filters and repeated ALE reauthorization when apps spawn many processes.
     struct ExeGroup {
         exe_path: String,
+        user_sid: Option<String>,
         network: NetworkPolicy,
         ips: Option<Vec<IpAddr>>,
         filter_ids: Vec<u64>,
@@ -129,6 +130,7 @@ mod runtime {
 
     struct DesiredGroup {
         exe_path: String,
+        user_sid: Option<String>,
         network: NetworkPolicy,
         ips: Option<Vec<IpAddr>>,
         updated_hash_rule: Option<(Uuid, String)>,
@@ -149,18 +151,16 @@ mod runtime {
     /// NTFS `FILE_SHARE_READ`-only image locking, and dynamic per-executable WFP
     /// permit filters as processes start and exit, rules change, or DNS answers arrive.
     pub async fn run_windows_enforcement_loop(
-        engine: ServiceEngine,
+        hub: crate::multi_user::MultiUserHub,
         data_dir: PathBuf,
         fallback_upstream: SocketAddr,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
+        let engine = hub.fallback_engine().clone();
         // If Curb starts while not enforcing (e.g. after a crash while enforcing and a
         // later emergency-disable), make sure no stale default-deny filters or loopback
         // DNS settings are left behind that could strand the machine offline.
-        let starts_enforcing = {
-            let guard = engine.state.lock_or_recover();
-            guard.config.mode.is_actively_enforcing(Utc::now())
-        };
+        let starts_enforcing = hub.any_enforcing(Utc::now());
         if !starts_enforcing {
             let dir = data_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -257,13 +257,22 @@ mod runtime {
             }
 
             let (enforcing, baseline, config_version, dns_version) = {
+                let now = Utc::now();
                 let mut guard = engine.state.lock_or_recover();
                 guard.dns_cache.prune_expired();
+                let mut combined_ver = guard.config_version;
+                let dns_ver = guard.dns_cache.version();
+                drop(guard);
+                for (_, eng) in hub.all_tenants() {
+                    let mut g = eng.state.lock_or_recover();
+                    g.dns_cache.prune_expired();
+                    combined_ver = combined_ver.wrapping_add(g.config_version);
+                }
                 (
-                    guard.config.mode.is_actively_enforcing(Utc::now()),
-                    guard.config.baseline.clone(),
-                    guard.config_version,
-                    guard.dns_cache.version(),
+                    hub.any_enforcing(now),
+                    hub.effective_baseline(),
+                    combined_ver,
+                    dns_ver,
                 )
             };
 
@@ -412,7 +421,7 @@ mod runtime {
             last_config_version = Some(config_version);
 
             tokio::task::block_in_place(|| {
-                reconcile(&engine, &wfp, &mut st, config_changed);
+                reconcile(&hub, &wfp, &mut st, config_changed);
             });
             last_dns_version = dns_version;
             engine.mark_wfp_dns_applied(dns_version);
@@ -528,183 +537,195 @@ mod runtime {
         }
     }
 
-    /// Desired-state reconciliation: evaluates live processes, computes one WFP filter
-    /// set per allowed executable, and atomically applies only the differences.
+    /// Desired-state reconciliation: evaluates live processes per OS user, computes one
+    /// SID-scoped WFP filter set per allowed `(user_sid, executable)`, and atomically applies
+    /// only the differences.
     fn reconcile(
-        engine: &ServiceEngine,
+        hub: &crate::multi_user::MultiUserHub,
         wfp: &WfpController,
         st: &mut LoopState,
         config_changed: bool,
     ) {
-        let live = snapshot_live_processes();
-
-        // Start from previously tracked processes that are still alive (unless rules
-        // changed, in which case every process is re-evaluated against the new rules).
-        let prev_tracked = {
-            let mut guard = engine.state.lock_or_recover();
-            std::mem::take(&mut guard.tracked_processes)
+        let live_all = snapshot_live_processes();
+        let tenants = hub.all_tenants();
+        let scopes: Vec<(Option<curb_core::user::OsUserKey>, ServiceEngine)> = if tenants.is_empty()
+        {
+            vec![(None, hub.fallback_engine().clone())]
+        } else {
+            tenants
+                .into_iter()
+                .map(|(k, e)| (Some(k), e))
+                .collect()
         };
 
-        let mut pending: Vec<(u32, u32, String)> = Vec::new();
-        {
-            let mut guard = engine.state.lock_or_recover();
-            for (pid, ppid, path) in &live {
-                if !config_changed {
-                    if let Some(t) = prev_tracked.get(pid) {
-                        if t.identity.path.eq_ignore_ascii_case(path) {
-                            guard.tracked_processes.insert(*pid, t.clone());
-                            continue;
-                        }
-                    }
-                }
-                pending.push((*pid, *ppid, path.clone()));
-            }
-        }
+        let mut desired: HashMap<String, DesiredGroup> = HashMap::new();
+        let mut tracked_pids: HashSet<u32> = HashSet::new();
+        let mut active_hash_pids: HashMap<u32, Uuid> = HashMap::new();
+        let mut active_learned: HashSet<String> = HashSet::new();
 
-        // Evaluate untracked processes. Multiple passes let helper processes inherit
-        // from parents that are matched later in the same snapshot. Acquire the NTFS
-        // `FILE_SHARE_READ`-only lock BEFORE `inspect_binary` to eliminate the TOCTOU
-        // window between signature/hash inspection and image locking.
-        let mut rules_updated = false;
-        for _pass in 0..3 {
-            let mut progressed = false;
-            let mut remaining = Vec::new();
-            for (pid, ppid, path) in pending {
-                let locked_now = if !st.locked_pids.contains(&pid) {
-                    st.locks.lock_for_pid(pid, Path::new(&path))
-                } else {
-                    false
-                };
-                let Ok(identity) = WindowsBinaryVerifier.inspect_binary(Path::new(&path)) else {
-                    if locked_now {
-                        st.locks.release_pid(pid);
-                    }
-                    continue;
-                };
+        for (owner_key, engine) in &scopes {
+            let user_sid = owner_key
+                .as_ref()
+                .and_then(|k| k.windows_sid_str().map(ToString::to_string));
+
+            let live: Vec<(u32, u32, String)> = match owner_key {
+                Some(target) => live_all
+                    .iter()
+                    .filter(|(pid, _, _)| curb_games::process::pid_owner_user(*pid).as_ref() == Some(target))
+                    .cloned()
+                    .collect(),
+                None => live_all.clone(),
+            };
+
+            let prev_tracked = {
                 let mut guard = engine.state.lock_or_recover();
-                // Backfill or refresh exe_path on user rules when a direct match is observed
-                // (e.g. when a self-updating app moves to a new versioned subfolder like
-                // `app-1.0.9175\Discord.exe`) so install-directory helper matching and
-                // proactive 0ms WFP filters automatically follow updates.
-                for rule in &mut guard.config.rules {
-                    if rule.enabled
-                        && rule.matcher.matches(&identity)
-                        && rule
-                            .exe_path
-                            .as_deref()
-                            .is_none_or(|p| !p.eq_ignore_ascii_case(&identity.path))
-                    {
-                        rule.exe_path = Some(identity.path.clone());
-                        rules_updated = true;
+                std::mem::take(&mut guard.tracked_processes)
+            };
+
+            let mut pending: Vec<(u32, u32, String)> = Vec::new();
+            {
+                let mut guard = engine.state.lock_or_recover();
+                for (pid, ppid, path) in &live {
+                    if !config_changed {
+                        if let Some(t) = prev_tracked.get(pid) {
+                            if t.identity.path.eq_ignore_ascii_case(path) {
+                                guard.tracked_processes.insert(*pid, t.clone());
+                                continue;
+                            }
+                        }
                     }
+                    pending.push((*pid, *ppid, path.clone()));
                 }
-                match guard.evaluate_process_detailed(Some(ppid), &identity) {
-                    Some(m) => {
-                        if !prev_tracked.contains_key(&pid) {
-                            info!(
-                                "Allowed PID {pid} ({}) via rule '{}'{}",
-                                identity.filename,
-                                m.rule_label,
-                                if m.updated_hash_fallback {
-                                    " [updated hash fallback]"
-                                } else {
-                                    ""
-                                }
-                            );
-                        }
-                        if locked_now {
-                            st.locked_pids.insert(pid);
-                        }
-                        if is_admin_protected_path(&identity.path) && !m.updated_hash_fallback {
-                            st.learned_paths.insert(identity.path.clone());
-                        }
-                        guard.tracked_processes.insert(
-                            pid,
-                            TrackedProcess {
-                                pid,
-                                identity,
-                                rule_id: m.rule_id,
-                                rule_label: m.rule_label,
-                                network: m.network,
-                                allow_subprocesses: m.subprocesses,
-                                is_hash_exact: m.is_hash_exact,
-                                updated_hash_fallback: m.updated_hash_fallback,
-                                dynamic_filter_ids: Vec::new(),
-                            },
-                        );
-                        progressed = true;
-                    }
-                    None => {
+            }
+
+            let mut rules_updated = false;
+            for _pass in 0..3 {
+                let mut progressed = false;
+                let mut remaining = Vec::new();
+                for (pid, ppid, path) in pending {
+                    let locked_now = if !st.locked_pids.contains(&pid) {
+                        st.locks.lock_for_pid(pid, Path::new(&path))
+                    } else {
+                        false
+                    };
+                    let Ok(identity) = WindowsBinaryVerifier.inspect_binary(Path::new(&path)) else {
                         if locked_now {
                             st.locks.release_pid(pid);
                         }
-                        remaining.push((pid, ppid, path));
+                        continue;
+                    };
+                    let mut guard = engine.state.lock_or_recover();
+                    for rule in &mut guard.config.rules {
+                        if rule.enabled
+                            && rule.matcher.matches(&identity)
+                            && rule
+                                .exe_path
+                                .as_deref()
+                                .is_none_or(|p| !p.eq_ignore_ascii_case(&identity.path))
+                        {
+                            rule.exe_path = Some(identity.path.clone());
+                            rules_updated = true;
+                        }
+                    }
+                    match guard.evaluate_process_detailed(Some(ppid), &identity) {
+                        Some(m) => {
+                            if !prev_tracked.contains_key(&pid) {
+                                info!(
+                                    "Allowed PID {pid} ({}) via rule '{}'{}",
+                                    identity.filename,
+                                    m.rule_label,
+                                    if m.updated_hash_fallback {
+                                        " [updated hash fallback]"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                            }
+                            if locked_now {
+                                st.locked_pids.insert(pid);
+                            }
+                            if is_admin_protected_path(&identity.path) && !m.updated_hash_fallback {
+                                st.learned_paths.insert(identity.path.clone());
+                            }
+                            guard.tracked_processes.insert(
+                                pid,
+                                TrackedProcess {
+                                    pid,
+                                    identity,
+                                    rule_id: m.rule_id,
+                                    rule_label: m.rule_label,
+                                    network: m.network,
+                                    allow_subprocesses: m.subprocesses,
+                                    is_hash_exact: m.is_hash_exact,
+                                    updated_hash_fallback: m.updated_hash_fallback,
+                                    dynamic_filter_ids: Vec::new(),
+                                },
+                            );
+                            progressed = true;
+                        }
+                        None => {
+                            if locked_now {
+                                st.locks.release_pid(pid);
+                            }
+                            remaining.push((pid, ppid, path));
+                        }
+                    }
+                }
+                pending = remaining;
+                if !progressed || pending.is_empty() {
+                    break;
+                }
+            }
+
+            if rules_updated {
+                let cfg = engine.state.lock_or_recover().config.clone();
+                engine.db_writer.save_config_async(cfg);
+            }
+
+            let candidate_paths = {
+                let guard = engine.state.lock_or_recover();
+                let mut paths = Vec::new();
+                for p in guard.candidate_rule_paths() {
+                    if is_admin_protected_path(&p)
+                        && !paths.iter().any(|x: &String| x.eq_ignore_ascii_case(&p))
+                    {
+                        paths.push(p);
+                    }
+                }
+                for p in &st.learned_paths {
+                    if is_admin_protected_path(p)
+                        && !paths.iter().any(|x| x.eq_ignore_ascii_case(p))
+                    {
+                        paths.push(p.clone());
+                    }
+                }
+                paths
+            };
+
+            let mut verified_proactive: Vec<(BinaryIdentity, NetworkPolicy)> = Vec::new();
+            for path in candidate_paths {
+                let Ok(identity) = WindowsBinaryVerifier.inspect_binary(Path::new(&path)) else {
+                    continue;
+                };
+                let verdict = {
+                    let guard = engine.state.lock_or_recover();
+                    guard.evaluate_process_detailed(None, &identity)
+                };
+                if let Some(m) = verdict {
+                    if !m.updated_hash_fallback {
+                        active_learned.insert(identity.path.clone());
+                        verified_proactive.push((identity, m.network));
                     }
                 }
             }
-            pending = remaining;
-            if !progressed || pending.is_empty() {
-                break;
-            }
-        }
 
-        if rules_updated {
-            let cfg = engine.state.lock_or_recover().config.clone();
-            engine.db_writer.save_config_async(cfg);
-        }
-
-        // Gather proactive candidate paths ONLY in admin-protected directories
-        // (`Program Files`, `Program Files (x86)`, `Windows`) so allowed system/installed
-        // apps keep 0ms WFP startup filters while user-writable directories (`%LOCALAPPDATA%`,
-        // Steam game libraries) cannot be exploited via closed-binary rename-and-swap.
-        let candidate_paths = {
-            let guard = engine.state.lock_or_recover();
-            let mut paths = Vec::new();
-            for p in guard.candidate_rule_paths() {
-                if is_admin_protected_path(&p)
-                    && !paths.iter().any(|x: &String| x.eq_ignore_ascii_case(&p))
-                {
-                    paths.push(p);
-                }
-            }
-            for p in &st.learned_paths {
-                if is_admin_protected_path(p)
-                    && !paths.iter().any(|x| x.eq_ignore_ascii_case(p))
-                {
-                    paths.push(p.clone());
-                }
-            }
-            paths
-        };
-
-        let mut verified_proactive: Vec<(BinaryIdentity, NetworkPolicy)> = Vec::new();
-        let mut active_learned = HashSet::new();
-        for path in candidate_paths {
-            let Ok(identity) = WindowsBinaryVerifier.inspect_binary(Path::new(&path)) else {
-                continue;
-            };
-            let verdict = {
-                let guard = engine.state.lock_or_recover();
-                guard.evaluate_process_detailed(None, &identity)
-            };
-            if let Some(m) = verdict {
-                if !m.updated_hash_fallback {
-                    active_learned.insert(identity.path.clone());
-                    verified_proactive.push((identity, m.network));
-                }
-            }
-        }
-        st.learned_paths = active_learned;
-
-        // Compute desired per-executable groups and NCSI permit IPs.
-        let (desired, tracked_pids, active_hash_pids, ncsi_enabled, ncsi_ips) = {
             let guard = engine.state.lock_or_recover();
             let mut pids: Vec<&u32> = guard.tracked_processes.keys().collect();
             pids.sort();
-            let mut desired: HashMap<String, DesiredGroup> = HashMap::new();
-            let mut active_hash_pids: HashMap<u32, Uuid> = HashMap::new();
+            let sid_prefix = user_sid.as_deref().unwrap_or("*");
             for pid in pids {
                 let t = &guard.tracked_processes[pid];
+                tracked_pids.insert(*pid);
                 if t.is_hash_exact {
                     if let Some(rid) = t.rule_id {
                         active_hash_pids.insert(*pid, rid);
@@ -715,31 +736,33 @@ mod runtime {
                 } else {
                     None
                 };
-                let key = t.identity.path.to_ascii_lowercase();
+                let key = format!("{sid_prefix}|{}", t.identity.path.to_ascii_lowercase());
                 desired.entry(key).or_insert_with(|| DesiredGroup {
                     exe_path: t.identity.path.clone(),
+                    user_sid: user_sid.clone(),
                     network: t.network.clone(),
                     ips: guard.allowed_ips_for_network(&t.network),
                     updated_hash_rule,
                 });
             }
             for (identity, network) in verified_proactive {
-                let key = identity.path.to_ascii_lowercase();
+                let key = format!("{sid_prefix}|{}", identity.path.to_ascii_lowercase());
                 desired.entry(key).or_insert_with(|| DesiredGroup {
                     exe_path: identity.path,
+                    user_sid: user_sid.clone(),
                     ips: guard.allowed_ips_for_network(&network),
                     network,
                     updated_hash_rule: None,
                 });
             }
-            let tracked: HashSet<u32> = guard.tracked_processes.keys().copied().collect();
-            (
-                desired,
-                tracked,
-                active_hash_pids,
-                guard.config.baseline.ncsi,
-                guard.ncsi_allowed_ips(),
-            )
+        }
+
+        st.learned_paths = active_learned;
+        let engine = hub.fallback_engine();
+        let (ncsi_enabled, ncsi_ips) = {
+            let b = hub.effective_baseline();
+            let ips = engine.state.lock_or_recover().ncsi_allowed_ips();
+            (b.ncsi, ips)
         };
         if let Ok(mut map) = st.hash_pids.write() {
             *map = active_hash_pids;
@@ -795,7 +818,8 @@ mod runtime {
         // Add or atomically update groups whose policy or resolved IPs changed.
         for (key, d) in desired {
             let unchanged = st.groups.get(&key).is_some_and(|g| {
-                g.network == d.network
+                g.user_sid == d.user_sid
+                    && g.network == d.network
                     && g.ips == d.ips
                     && g.updated_hash_rule == d.updated_hash_rule
             });
@@ -807,18 +831,20 @@ mod runtime {
                 .get(&key)
                 .map(|g| g.filter_ids.clone())
                 .unwrap_or_default();
-            match wfp.replace_app_dynamic(
+            match wfp.replace_app_dynamic_for_user(
                 &old_ids,
                 Path::new(&d.exe_path),
                 &d.network,
                 d.ips.as_deref(),
                 None,
+                d.user_sid.as_deref(),
             ) {
                 Ok(ids) => {
                     st.groups.insert(
                         key,
                         ExeGroup {
                             exe_path: d.exe_path,
+                            user_sid: d.user_sid,
                             network: d.network,
                             ips: d.ips,
                             filter_ids: ids,

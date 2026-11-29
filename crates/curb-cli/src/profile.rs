@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use curb_core::presets::PresetHost;
 use curb_core::steam::discover_steam_games_with;
+use curb_games::process::find_matching_pids;
 use curb_games::profiler::{ProfileSession, ProfileState};
-use curb_games::telemetry::TelemetrySampler;
-use curb_games::{resolve_watched_dirs, DetectorRegistry, GameTelemetrySnapshot};
+use curb_games::{DetectorRegistry, PresenceConfig, PresencePoller, PresenceSnapshot};
 use curb_preset_steam::SteamPresetPlugin;
 
 pub struct ProfileArgs {
@@ -21,11 +21,22 @@ pub struct ProfileArgs {
     pub post_guard_secs: f64,
 }
 
+fn parse_profile_state(input: &str) -> Option<ProfileState> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "menu" | "m" | "idle" => Some(ProfileState::Idle),
+        "lobby" | "l" => Some(ProfileState::Lobby),
+        "searching" | "search" => Some(ProfileState::Searching),
+        "playing" | "p" | "match" => Some(ProfileState::Playing),
+        "post" | "postgame" | "post_game" => Some(ProfileState::PostGame),
+        _ => None,
+    }
+}
+
 pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
-    let mut registry = DetectorRegistry::default();
+    let registry = DetectorRegistry::default();
     let Some((app_id, resolved_name)) = registry.resolve_app_id(&args.game) else {
         eprintln!(
-            "Could not resolve game '{}'. Pass a Steam AppID (e.g. 976730, 4178190) or alias ('halo', 'astro').",
+            "Could not resolve game '{}'. Pass a Steam AppID (e.g. 976730) or alias ('halo').",
             args.game
         );
         std::process::exit(1);
@@ -65,37 +76,43 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
         }
     }
 
-    let watched_rel = registry
-        .get_mut(app_id)
-        .map(|d| d.watched_relative_paths())
-        .unwrap_or(&[]);
-    let watched_dirs = resolve_watched_dirs(app_id, steam_root.as_deref(), watched_rel);
+    let presence_cfg = PresenceConfig::from_env_and_steam(steam_root.as_deref());
 
     println!("============================================================");
-    println!(" Curb Interactive Game Profiler");
+    println!(" Curb Presence Profiler (Steam / Discord / Xbox Live)");
     println!("============================================================");
     println!(" Game         : {game_name} (AppID {app_id})");
-    if let Some(dir) = &install_dir {
-        println!(" Install Dir  : {}", dir.display());
-    } else {
-        println!(" Install Dir  : (not auto-discovered; matching by exe hints)");
-    }
-    if !exe_hints_owned.is_empty() {
-        println!(" Exe Hints    : {}", exe_hints_owned.join(", "));
-    }
-    if !watched_dirs.is_empty() {
-        println!(
-            " Watched Dirs : {}",
-            watched_dirs
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
     println!(
-        " Delay Guards : -{:.0}s before transitions, +{:.0}s after transitions",
-        args.pre_guard_secs, args.post_guard_secs
+        " Steam ID64   : {}",
+        presence_cfg
+            .steam_id64
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "(not found — set CURB_STEAM_ID64)".into())
+    );
+    println!(
+        " Steam Key    : {}",
+        if presence_cfg.steam_api_key.is_some() {
+            "configured (CURB_STEAM_API_KEY)"
+        } else {
+            "not set (using public Steam miniprofile Rich Presence)"
+        }
+    );
+    println!(
+        " Discord ID   : {}",
+        presence_cfg
+            .discord_user_id
+            .as_deref()
+            .unwrap_or("(not set — set CURB_DISCORD_USER_ID)")
+    );
+    println!(
+        " Xbox Live    : {}",
+        if presence_cfg.xbox_xuid.is_some()
+            && (presence_cfg.xbox_xsts_token.is_some() || presence_cfg.xbox_api_key.is_some())
+        {
+            "configured"
+        } else {
+            "(not set — set CURB_XBOX_XUID + CURB_XBOX_API_KEY or CURB_XBOX_XSTS_TOKEN)"
+        }
     );
     println!("------------------------------------------------------------");
 
@@ -110,22 +127,25 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
     }
 
     println!();
-    println!("Assuming initial state: [MENU]");
+    println!("Assuming initial state: [LOBBY]");
     println!("As you play, alt-tab back here and type the current state:");
-    println!("  menu     (or m)  - Main menu / title screen");
-    println!("  lobby    (or l)  - Matchmaking / pre-game or post-game lobby");
+    println!("  lobby    (or l)  - Menus / matchmaking / pre-game or post-game lobby");
     println!("  playing  (or p)  - Actively in a live match");
-    println!("  status   (or s)  - Print live telemetry snapshot right now");
+    println!("  status   (or s)  - Print live Steam / Discord / Xbox Live presence right now");
     println!("  note <text>      - Attach a timestamped note");
-    println!("  done     (or q)  - Finish, analyze (accounting for alt-tab delay), and save JSON");
+    println!("  done     (or q)  - Finish, evaluate match-aware eligibility, and save JSON");
     println!();
 
-    let mut session = ProfileSession::new(app_id, game_name.clone());
-    session.pre_transition_guard_secs = args.pre_guard_secs;
-    session.post_transition_guard_secs = args.post_guard_secs;
+    let mut session = ProfileSession::new(
+        app_id,
+        game_name.clone(),
+        args.pre_guard_secs,
+        args.post_guard_secs,
+    );
+    session.record_transition(0.0, ProfileState::Lobby, None);
 
     let session_arc = Arc::new(Mutex::new(session));
-    let latest_snap: Arc<Mutex<Option<GameTelemetrySnapshot>>> = Arc::new(Mutex::new(None));
+    let latest_snap: Arc<Mutex<Option<PresenceSnapshot>>> = Arc::new(Mutex::new(None));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let started_at = Instant::now();
 
@@ -133,30 +153,27 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
     let bg_latest = latest_snap.clone();
     let bg_stop = stop_flag.clone();
     let bg_install_dir = install_dir.clone();
-    let bg_watched_dirs = watched_dirs.clone();
     let bg_hints = exe_hints_owned.clone();
+    let bg_cfg = presence_cfg.clone();
 
     let sampler_thread = std::thread::spawn(move || {
-        let mut sampler = TelemetrySampler::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime for presence profiler");
+        let mut poller = PresencePoller::new();
         let hint_refs: Vec<&str> = bg_hints.iter().map(|s| s.as_str()).collect();
         let mut announced_found = false;
 
         while !bg_stop.load(Ordering::Relaxed) {
-            let snap = sampler.sample(
-                app_id,
-                bg_install_dir.as_deref(),
-                &hint_refs,
-                &bg_watched_dirs,
-            );
-            if !announced_found && !snap.pids.is_empty() {
+            let pids = find_matching_pids(bg_install_dir.as_deref(), &hint_refs);
+            if !announced_found && !pids.is_empty() {
                 announced_found = true;
-                println!(
-                    "\n[detected game process: PID(s) {:?}]",
-                    snap.pids
-                );
-                print!("curb-profile [menu]> ");
+                println!("\n[detected game process: PID(s) {:?}]", pids);
+                print!("curb-profile [lobby]> ");
                 let _ = io::stdout().flush();
             }
+            let snap = rt.block_on(poller.poll(app_id, pids, &bg_cfg));
             let elapsed = started_at.elapsed().as_secs_f64();
             {
                 let mut latest = bg_latest.lock().unwrap();
@@ -166,11 +183,11 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
                 let mut sess = bg_session.lock().unwrap();
                 sess.add_sample(elapsed, snap);
             }
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(2));
         }
     });
 
-    let mut current_state = ProfileState::Menu;
+    let mut current_state = ProfileState::Lobby;
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
 
@@ -197,88 +214,80 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
             match snap_opt {
                 Some(snap) => {
                     println!(
-                        "  t={elapsed:.1}s | state={} | pids={:?} | udp_sockets={} | tcp_conns={} | io={:.1} KB/s | files={}",
+                        "  t={elapsed:.1}s | state={} | pids={:?}",
                         current_state.as_str(),
-                        snap.pids,
-                        snap.non_loopback_udp_count(),
-                        snap.tcp_endpoints.len(),
-                        snap.total_bytes_per_sec() as f64 / 1024.0,
-                        snap.file_activities.len()
+                        snap.pids
+                    );
+                    println!(
+                        "    Steam     : {:?}",
+                        snap.steam.as_ref().and_then(|s| s.rich_presence.as_deref())
+                    );
+                    println!(
+                        "    Discord   : {:?} / {:?}",
+                        snap.discord.as_ref().and_then(|d| d.details.as_deref()),
+                        snap.discord.as_ref().and_then(|d| d.state.as_deref())
+                    );
+                    println!(
+                        "    Xbox Live : {:?}",
+                        snap.xbox_live
+                            .as_ref()
+                            .and_then(|x| x.rich_presence.as_deref())
                     );
                 }
-                None => println!("  No telemetry sample collected yet..."),
+                None => println!("  No presence sample collected yet..."),
             }
             continue;
         }
 
-        if let Some(note_text) = trimmed.strip_prefix("note ").or_else(|| trimmed.strip_prefix("NOTE ")) {
+        if let Some(note_text) = trimmed
+            .strip_prefix("note ")
+            .or_else(|| trimmed.strip_prefix("NOTE "))
+        {
             let elapsed = started_at.elapsed().as_secs_f64();
-            session_arc
-                .lock()
-                .unwrap()
-                .add_marker(elapsed, current_state, Some(note_text.trim().to_string()));
+            session_arc.lock().unwrap().record_transition(
+                elapsed,
+                current_state,
+                Some(note_text.trim().to_string()),
+            );
             println!("  Recorded note at t={elapsed:.1}s.");
             continue;
         }
 
-        if let Some(new_state) = ProfileState::parse(trimmed) {
+        if let Some(new_state) = parse_profile_state(trimmed) {
             let elapsed = started_at.elapsed().as_secs_f64();
             current_state = new_state;
             session_arc
                 .lock()
                 .unwrap()
-                .add_marker(elapsed, new_state, None);
+                .record_transition(elapsed, new_state, None);
             println!(
-                "  Marked state -> [{}] at t={elapsed:.1}s (will trim -{:.0}s/+{:.0}s around transition).",
+                "  Marked state -> [{}] at t={elapsed:.1}s.",
                 new_state.as_str().to_uppercase(),
-                args.pre_guard_secs,
-                args.post_guard_secs
             );
             continue;
         }
 
-        println!("  Unknown command '{trimmed}'. Use: menu | lobby | playing | status | note <text> | done");
+        println!("  Unknown command '{trimmed}'. Use: lobby | playing | status | note <text> | done");
     }
 
     stop_flag.store(true, Ordering::Relaxed);
     let _ = sampler_thread.join();
 
-    let final_session = session_arc.lock().unwrap().clone();
-    let analysis = final_session.analyze();
+    let mut final_session = session_arc.lock().unwrap().clone();
+    let report = final_session.analyze();
 
     println!();
     println!("============================================================");
-    println!(" Calibration Summary: {} (AppID {})", analysis.game_name, analysis.app_id);
-    println!(
-        " Total samples: {} | Trimmed transition samples: {}",
-        analysis.total_samples, analysis.trimmed_transition_samples
-    );
+    println!(" Presence Profile Summary: {} (AppID {})", game_name, app_id);
     println!("------------------------------------------------------------");
-    println!(
-        " {:<10} {:>8} {:>10} {:>10} {:>12} {:>12}",
-        "State", "Samples", "Med UDP", "Med TCP", "Med KB/s", "P90 KB/s"
-    );
-    for (state, stats) in &analysis.state_stats {
-        println!(
-            " {:<10} {:>8} {:>10} {:>10} {:>12.1} {:>12.1}",
-            state.as_str(),
-            stats.sample_count,
-            stats.median_udp_sockets,
-            stats.median_tcp_conns,
-            stats.median_bytes_per_sec as f64 / 1024.0,
-            stats.p90_bytes_per_sec as f64 / 1024.0
-        );
-    }
-    if let Some(rec) = &analysis.recommendation {
-        println!("------------------------------------------------------------");
-        println!(" Suggested min_udp_sockets   : {}", rec.suggested_min_udp_sockets);
-        println!(
-            " Suggested min_bytes_per_sec : {} ({:.1} KB/s)",
-            rec.suggested_min_bytes_per_sec,
-            rec.suggested_min_bytes_per_sec as f64 / 1024.0
-        );
-        println!(" Assessment: {}", rec.notes);
-    }
+    println!(" Lobby Steam RP      : {:?}", report.lobby.steam_rich_presence);
+    println!(" Playing Steam RP    : {:?}", report.playing.steam_rich_presence);
+    println!(" Lobby Discord       : {:?}", report.lobby.discord_status);
+    println!(" Playing Discord     : {:?}", report.playing.discord_status);
+    println!(" Lobby Xbox Live     : {:?}", report.lobby.xbox_rich_presence);
+    println!(" Playing Xbox Live   : {:?}", report.playing.xbox_rich_presence);
+    println!("------------------------------------------------------------");
+    println!(" Verdict: {}", report.verdict);
     println!("============================================================");
 
     let out_path = args.output.unwrap_or_else(|| {
@@ -286,12 +295,12 @@ pub fn run_profile(args: ProfileArgs, host: &dyn PresetHost) {
         PathBuf::from(format!("curb-profile-{app_id}-{ts}.json"))
     });
 
-    let report = serde_json::json!({
-        "analysis": analysis,
+    let payload = serde_json::json!({
+        "report": report,
         "session": final_session,
     });
-    match write_report(&out_path, &report) {
-        Ok(()) => println!("Saved full calibration profile to: {}", out_path.display()),
+    match write_report(&out_path, &payload) {
+        Ok(()) => println!("Saved presence profile to: {}", out_path.display()),
         Err(e) => eprintln!("Failed to save profile JSON: {e}"),
     }
 }

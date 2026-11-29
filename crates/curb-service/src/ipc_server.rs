@@ -4,22 +4,27 @@ use tracing::info;
 use curb_core::ipc::{IpcRequest, IpcResponse};
 
 use crate::engine::ServiceEngine;
+use crate::multi_user::MultiUserHub;
 
 /// Starts the IPC server:
 /// - Windows: Named Pipe `\\.\pipe\curb-ipc`
 /// - Non-Windows (dev): Unix domain socket `/tmp/curb-ipc.sock`
+///
+/// Each incoming client connection is authenticated by the OS kernel (`SO_PEERCRED` on Linux,
+/// `GetNamedPipeClientProcessId` + `TokenUser` SID on Windows) and routed to that OS user's
+/// isolated [`ServiceEngine`] tenant inside [`MultiUserHub`].
 pub async fn run_ipc_server(
-    engine: ServiceEngine,
+    hub: MultiUserHub,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        run_windows_pipe_server(engine, shutdown).await
+        run_windows_pipe_server(hub, shutdown).await
     }
 
     #[cfg(not(windows))]
     {
-        run_unix_socket_server(engine, shutdown).await
+        run_unix_socket_server(hub, shutdown).await
     }
 }
 
@@ -150,8 +155,26 @@ where
 }
 
 #[cfg(windows)]
+fn windows_pipe_client_user(
+    pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
+) -> Option<curb_core::user::OsUserKey> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+    let mut pid: u32 = 0;
+    let ok = unsafe {
+        GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).is_ok()
+    };
+    if !ok || pid == 0 {
+        return None;
+    }
+    curb_games::process::pid_owner_user(pid)
+}
+
+#[cfg(windows)]
 async fn run_windows_pipe_server(
-    engine: ServiceEngine,
+    hub: MultiUserHub,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     use curb_core::ipc::WINDOWS_PIPE_NAME;
@@ -246,7 +269,12 @@ async fn run_windows_pipe_server(
                 let connected = server;
                 server = sec.create_pipe(false)?;
 
-                let eng = engine.clone();
+                let eng = match windows_pipe_client_user(&connected) {
+                    Some(key) => hub
+                        .engine_for_user(&key)
+                        .unwrap_or_else(|_| hub.fallback_engine().clone()),
+                    None => hub.fallback_engine().clone(),
+                };
                 tokio::spawn(async move {
                     handle_stream(connected, eng).await;
                 });
@@ -257,7 +285,7 @@ async fn run_windows_pipe_server(
 
 #[cfg(not(windows))]
 async fn run_unix_socket_server(
-    engine: ServiceEngine,
+    hub: MultiUserHub,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -292,7 +320,14 @@ async fn run_unix_socket_server(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
-                        let eng = engine.clone();
+                        let eng = match stream.peer_cred() {
+                            Ok(cred) => {
+                                let key = curb_core::user::OsUserKey::linux_uid(cred.uid());
+                                hub.engine_for_user(&key)
+                                    .unwrap_or_else(|_| hub.fallback_engine().clone())
+                            }
+                            Err(_) => hub.fallback_engine().clone(),
+                        };
                         tokio::spawn(async move {
                             handle_stream(stream, eng).await;
                         });

@@ -64,6 +64,7 @@ impl DemoState {
                         ..Default::default()
                     },
                     playtime_limits_enabled: true,
+                    presence_accounts: Default::default(),
                     rules: vec![
                         Rule {
                             id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
@@ -1119,6 +1120,26 @@ impl CurbBackend {
         }
         match self
             .dispatch_request(IpcRequest::SetPlaytimeLimitsEnabled { token, enabled })
+            .await?
+        {
+            IpcResponse::Snapshot { data } => Ok(data),
+            IpcResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from Curb".into()),
+        }
+    }
+
+    pub async fn set_presence_accounts(
+        &self,
+        token: String,
+        accounts: curb_core::config::PresenceAccountsConfig,
+    ) -> Result<ServiceSnapshot, String> {
+        if let Some(demo) = &self.demo {
+            let mut g = demo.lock().unwrap();
+            g.snapshot.config.presence_accounts = accounts;
+            return Ok(g.snapshot.clone());
+        }
+        match self
+            .dispatch_request(IpcRequest::SetPresenceAccounts { token, accounts })
             .await?
         {
             IpcResponse::Snapshot { data } => Ok(data),

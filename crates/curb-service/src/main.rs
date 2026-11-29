@@ -2,6 +2,7 @@ mod dns_proxy;
 mod engine;
 mod ipc_server;
 mod linux;
+mod multi_user;
 mod p2p_host;
 mod playtime_loop;
 mod windows;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use tracing::{error, info, warn};
 
-use crate::engine::ServiceEngine;
+use crate::multi_user::MultiUserHub;
 
 fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
@@ -227,23 +228,24 @@ async fn run_service_runtime(
     info!("Starting curb-service with data dir: {}", data_dir.display());
 
     let adaptors = build_service_adaptors();
-    let engine = match ServiceEngine::with_adaptors(data_dir.clone(), adaptors) {
-        Ok(e) => e,
+    let hub = match MultiUserHub::open(data_dir.clone(), adaptors) {
+        Ok(h) => h,
         Err(e) => {
-            error!("Failed to initialize Curb engine: {e}");
+            error!("Failed to initialize Curb multi-user hub: {e}");
             return;
         }
     };
+    let engine = hub.fallback_engine().clone();
 
     if let Some(power_notify) = power_resume_notify {
-        let eng = engine.clone();
+        let h = hub.clone();
         let mut sd = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = power_notify.notified() => {
                         info!("System power event received — refreshing adapter DNS and NCSI");
-                        eng.notify_dns_refresh();
+                        h.notify_dns_refresh();
                     }
                     _ = sd.changed() => {
                         if *sd.borrow() {
@@ -257,35 +259,35 @@ async fn run_service_runtime(
 
     #[cfg(windows)]
     let wf_task = {
-        let wf_engine = engine.clone();
+        let wf_hub = hub.clone();
         let wf_dir = data_dir.clone();
         let wf_upstream = args.dns_upstream;
         let wf_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            windows::run_windows_enforcement_loop(wf_engine, wf_dir, wf_upstream, wf_shutdown)
-                .await;
+            windows::run_windows_enforcement_loop(wf_hub, wf_dir, wf_upstream, wf_shutdown).await;
         })
     };
 
     #[cfg(target_os = "linux")]
     let linux_task = {
-        let lx_engine = engine.clone();
+        let lx_hub = hub.clone();
         let lx_dns_port = args.dns_bind.port();
         let lx_upstream = args.dns_upstream;
         let lx_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            linux::run_linux_enforcement_loop(lx_engine, lx_dns_port, lx_upstream, lx_shutdown)
-                .await;
+            linux::run_linux_enforcement_loop(lx_hub, lx_dns_port, lx_upstream, lx_shutdown).await;
         })
     };
 
     if !args.no_dns {
-        let dns_engine = engine.clone();
+        let dns_hub = hub.clone();
         let bind = args.dns_bind;
         let upstream = args.dns_upstream;
         tokio::spawn(async move {
             loop {
-                if let Err(e) = dns_proxy::run_dns_proxy(dns_engine.clone(), bind, upstream).await {
+                if let Err(e) =
+                    dns_proxy::run_dns_proxy_for_hub(dns_hub.clone(), bind, upstream).await
+                {
                     warn!("Local DNS proxy stopped ({bind}): {e}; restarting in 2s");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -322,10 +324,10 @@ async fn run_service_runtime(
     }
 
     let playtime_task = {
-        let pt_engine = engine.clone();
+        let pt_hub = hub.clone();
         let pt_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            playtime_loop::run_playtime_loop(pt_engine, pt_shutdown).await;
+            playtime_loop::run_playtime_loop(pt_hub, pt_shutdown).await;
         })
     };
 
@@ -337,7 +339,7 @@ async fn run_service_runtime(
         })
     };
 
-    if let Err(e) = ipc_server::run_ipc_server(engine, shutdown_rx).await {
+    if let Err(e) = ipc_server::run_ipc_server(hub, shutdown_rx).await {
         error!("IPC server failed: {e}");
         let _ = shutdown_tx.send(true);
     }

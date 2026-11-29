@@ -516,6 +516,31 @@ impl PresetsConfig {
     }
 }
 
+/// Connected gaming accounts used by Curb for confident match-aware presence
+/// (Steam API / Rich Presence and Xbox Live Presence).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PresenceAccountsConfig {
+    /// Connected Steam account (`SteamID64`, from 1-click Steam OpenID sign-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_id64: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_display_name: Option<String>,
+    /// Connected Xbox Live account (from 1-click Microsoft OAuth2 PKCE sign-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xbox_xuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xbox_gamertag: Option<String>,
+    /// Long-lived Microsoft OAuth2 refresh token used to silently renew XBL/XSTS tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xbox_refresh_token: Option<String>,
+    /// Cached `XBL3.0 x=<uhs>;<token>` authorization header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xbox_xsts_token: Option<String>,
+    /// ISO-8601 expiry timestamp (`NotAfter`) for `xbox_xsts_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xbox_xsts_expires_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     pub schema_version: u32,
@@ -525,6 +550,9 @@ pub struct Config {
     /// Global master toggle allowing an admin to disable all playtime limits across all games.
     #[serde(default = "default_true")]
     pub playtime_limits_enabled: bool,
+    /// Connected Steam / Xbox Live accounts for match-aware presence detection.
+    #[serde(default)]
+    pub presence_accounts: PresenceAccountsConfig,
     pub rules: Vec<Rule>,
 }
 
@@ -536,6 +564,7 @@ impl Default for Config {
             baseline: BaselinePolicy::default(),
             presets: PresetsConfig::default(),
             playtime_limits_enabled: true,
+            presence_accounts: PresenceAccountsConfig::default(),
             rules: Vec::new(),
         }
     }

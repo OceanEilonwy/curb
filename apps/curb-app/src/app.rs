@@ -446,6 +446,18 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
     win.on_reset_all_playtime_limits(move || {
         with_controller(gen_id, |c| c.handle_reset_all_playtime_limits())
     });
+    win.on_connect_xbox_live(move || {
+        with_controller(gen_id, |c| c.handle_connect_xbox_live())
+    });
+    win.on_disconnect_xbox_live(move || {
+        with_controller(gen_id, |c| c.handle_disconnect_xbox_live())
+    });
+    win.on_connect_steam(move || {
+        with_controller(gen_id, |c| c.handle_connect_steam())
+    });
+    win.on_disconnect_steam(move || {
+        with_controller(gen_id, |c| c.handle_disconnect_steam())
+    });
     win.on_toggle_rule_playtime(move |id| {
         with_controller(gen_id, |c| {
             c.mutate_rule(&id, |r| {
@@ -884,6 +896,32 @@ impl AppController {
             .any(|r| r.playtime_limit.as_ref().is_some_and(|l| l.enabled));
         win.set_playtime_limits_enabled(snap.config.playtime_limits_enabled);
         win.set_has_any_playtime_limits(has_any_limits);
+
+        // Connected gaming accounts (Xbox Live & Steam)
+        let pa = &snap.config.presence_accounts;
+        let xbox_connected = pa.xbox_xuid.is_some() && pa.xbox_refresh_token.is_some();
+        let xbox_label = if xbox_connected {
+            match &pa.xbox_gamertag {
+                Some(gt) if !gt.is_empty() => format!("Connected as {gt}"),
+                _ => "Connected".to_string(),
+            }
+        } else {
+            "Not connected".to_string()
+        };
+        win.set_xbox_connected(xbox_connected);
+        win.set_xbox_label(xbox_label.into());
+
+        let steam_connected = pa.steam_id64.is_some();
+        let steam_label = if steam_connected {
+            match &pa.steam_display_name {
+                Some(name) if !name.is_empty() => format!("Connected as {name}"),
+                _ => "Connected".to_string(),
+            }
+        } else {
+            "Auto-detected from local Steam".to_string()
+        };
+        win.set_steam_connected(steam_connected);
+        win.set_steam_label(steam_label.into());
 
         // Track newly flagged hash-verified rules per device (local vs remote peer)
         // so switching devices does not re-trigger toasts.
@@ -3154,6 +3192,166 @@ impl AppController {
                     Ok(snap) => {
                         c.snapshot = Some(snap);
                         c.sync_all();
+                    }
+                    Err(e) => c.show_toast(&e),
+                });
+            });
+        });
+    }
+
+    fn handle_connect_xbox_live(&mut self) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let mut accounts = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.presence_accounts.clone())
+            .unwrap_or_default();
+        if let Some(win) = self.window() {
+            win.set_xbox_busy(true);
+        }
+        let backend = self.backend.clone();
+        let gen_id = self.gen_id;
+        self.backend.spawn(async move {
+            let auth_res = curb_games::auth::connect_xbox_live().await;
+            let save_res = match auth_res {
+                Ok(xbox) => {
+                    let label = xbox
+                        .gamertag
+                        .clone()
+                        .unwrap_or_else(|| "Xbox Live".to_string());
+                    accounts.xbox_xuid = Some(xbox.xuid);
+                    accounts.xbox_gamertag = xbox.gamertag;
+                    accounts.xbox_refresh_token = Some(xbox.refresh_token);
+                    accounts.xbox_xsts_token = Some(xbox.xsts_header);
+                    accounts.xbox_xsts_expires_at = xbox.xsts_expires_at;
+                    backend
+                        .set_presence_accounts(tok, accounts)
+                        .await
+                        .map(|snap| (snap, label))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    if let Some(win) = c.window() {
+                        win.set_xbox_busy(false);
+                    }
+                    match save_res {
+                        Ok((snap, label)) => {
+                            c.snapshot = Some(snap);
+                            c.sync_all();
+                            c.show_toast(&format!("Connected Xbox Live as {label}"));
+                        }
+                        Err(e) => c.show_toast(&e),
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_disconnect_xbox_live(&mut self) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let mut accounts = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.presence_accounts.clone())
+            .unwrap_or_default();
+        accounts.xbox_xuid = None;
+        accounts.xbox_gamertag = None;
+        accounts.xbox_refresh_token = None;
+        accounts.xbox_xsts_token = None;
+        accounts.xbox_xsts_expires_at = None;
+        let backend = self.backend.clone();
+        let gen_id = self.gen_id;
+        self.backend.spawn(async move {
+            let res = backend.set_presence_accounts(tok, accounts).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| match res {
+                    Ok(snap) => {
+                        c.snapshot = Some(snap);
+                        c.sync_all();
+                        c.show_toast("Disconnected Xbox Live");
+                    }
+                    Err(e) => c.show_toast(&e),
+                });
+            });
+        });
+    }
+
+    fn handle_connect_steam(&mut self) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let mut accounts = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.presence_accounts.clone())
+            .unwrap_or_default();
+        if let Some(win) = self.window() {
+            win.set_steam_busy(true);
+        }
+        let backend = self.backend.clone();
+        let gen_id = self.gen_id;
+        self.backend.spawn(async move {
+            let auth_res = curb_games::auth::connect_steam().await;
+            let save_res = match auth_res {
+                Ok(steam) => {
+                    let label = steam
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| "Steam".to_string());
+                    accounts.steam_id64 = Some(steam.steam_id64);
+                    accounts.steam_display_name = steam.display_name;
+                    backend
+                        .set_presence_accounts(tok, accounts)
+                        .await
+                        .map(|snap| (snap, label))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    if let Some(win) = c.window() {
+                        win.set_steam_busy(false);
+                    }
+                    match save_res {
+                        Ok((snap, label)) => {
+                            c.snapshot = Some(snap);
+                            c.sync_all();
+                            c.show_toast(&format!("Connected Steam as {label}"));
+                        }
+                        Err(e) => c.show_toast(&e),
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_disconnect_steam(&mut self) {
+        let Some(tok) = self.require_token() else {
+            return;
+        };
+        let mut accounts = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.presence_accounts.clone())
+            .unwrap_or_default();
+        accounts.steam_id64 = None;
+        accounts.steam_display_name = None;
+        let backend = self.backend.clone();
+        let gen_id = self.gen_id;
+        self.backend.spawn(async move {
+            let res = backend.set_presence_accounts(tok, accounts).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| match res {
+                    Ok(snap) => {
+                        c.snapshot = Some(snap);
+                        c.sync_all();
+                        c.show_toast("Disconnected Steam");
                     }
                     Err(e) => c.show_toast(&e),
                 });

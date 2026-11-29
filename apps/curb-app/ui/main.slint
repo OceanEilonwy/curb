@@ -114,6 +114,12 @@ export component MainWindow inherits Window {
     in property <[RuleItem]> rules: [];
     in property <bool> playtime-limits-enabled: true;
     in property <bool> has-any-playtime-limits: false;
+    in property <bool> xbox-connected: false;
+    in property <string> xbox-label: "Not connected";
+    in property <bool> xbox-busy: false;
+    in property <bool> steam-connected: false;
+    in property <string> steam-label: "Not connected";
+    in property <bool> steam-busy: false;
 
     // Blocked tab properties
     in property <[BlockedEventItem]> blocked-events: [];
@@ -278,6 +284,10 @@ export component MainWindow inherits Window {
     callback toggle-pw-form();
     callback submit-password-change(string, string, string);
     callback remove-local-password();
+    callback connect-xbox-live();
+    callback disconnect-xbox-live();
+    callback connect-steam();
+    callback disconnect-steam();
 
     // Picker callbacks
     callback picker-cancel();
@@ -1019,8 +1029,18 @@ export component MainWindow inherits Window {
                     health-overall: root.health-overall;
                     health-mode-label: root.health-mode-label;
                     health-items: root.health-items;
+                    xbox-connected: root.xbox-connected;
+                    xbox-label: root.xbox-label;
+                    xbox-busy: root.xbox-busy;
+                    steam-connected: root.steam-connected;
+                    steam-label: root.steam-label;
+                    steam-busy: root.steam-busy;
 
                     refresh-install-health => { root.refresh-install-health(); }
+                    connect-xbox-live => { root.connect-xbox-live(); }
+                    disconnect-xbox-live => { root.disconnect-xbox-live(); }
+                    connect-steam => { root.connect-steam(); }
+                    disconnect-steam => { root.disconnect-steam(); }
                     require-unlock => { root.open-unlock(); }
                     upgrade-to-full => { root.upgrade-to-full(); }
                     uninstall-service => { root.uninstall-service(); }

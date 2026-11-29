@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::engine::{LockExt, ServiceEngine};
+use crate::multi_user::MultiUserHub;
 
 const MAX_CONCURRENT_DNS_QUERIES: usize = 256;
 
@@ -22,8 +23,29 @@ const MAX_CONCURRENT_DNS_QUERIES: usize = 256;
 /// upstream DNS servers (falling back to `upstream` / `8.8.8.8:53`), records returned
 /// A/AAAA records into Curb's `DnsCache` with TTLs (waking WFP reconciliation
 /// immediately), and returns `REFUSED` for blocked domains.
+#[allow(dead_code)]
 pub async fn run_dns_proxy(
     engine: ServiceEngine,
+    bind_addr: SocketAddr,
+    upstream: SocketAddr,
+) -> std::io::Result<()> {
+    run_dns_proxy_inner(engine, None, bind_addr, upstream).await
+}
+
+/// Multi-user DNS proxy: allows queries permitted by any active OS user tenant and
+/// propagates resolved DNS answers into every tenant's DNS cache.
+pub async fn run_dns_proxy_for_hub(
+    hub: MultiUserHub,
+    bind_addr: SocketAddr,
+    upstream: SocketAddr,
+) -> std::io::Result<()> {
+    let engine = hub.fallback_engine().clone();
+    run_dns_proxy_inner(engine, Some(hub), bind_addr, upstream).await
+}
+
+async fn run_dns_proxy_inner(
+    engine: ServiceEngine,
+    hub: Option<MultiUserHub>,
     bind_addr: SocketAddr,
     upstream: SocketAddr,
 ) -> std::io::Result<()> {
@@ -58,9 +80,10 @@ pub async fn run_dns_proxy(
     // Best-effort TCP DNS listeners (RFC 1035, required for large responses / DNSSEC).
     if let Ok(tcp_v4) = TcpListener::bind(bind_addr).await {
         let eng = engine.clone();
+        let hub_c = hub.clone();
         let sem = permits.clone();
         tokio::spawn(async move {
-            run_tcp_loop(tcp_v4, eng, upstream, sem).await;
+            run_tcp_loop(tcp_v4, eng, hub_c, upstream, sem).await;
         });
     } else {
         warn!("Could not bind IPv4 TCP DNS proxy on {bind_addr}");
@@ -69,9 +92,10 @@ pub async fn run_dns_proxy(
     if let Some(addr) = v6_addr {
         if let Ok(tcp_v6) = TcpListener::bind(addr).await {
             let eng = engine.clone();
+            let hub_c = hub.clone();
             let sem = permits.clone();
             tokio::spawn(async move {
-                run_tcp_loop(tcp_v6, eng, upstream, sem).await;
+                run_tcp_loop(tcp_v6, eng, hub_c, upstream, sem).await;
             });
         }
     }
@@ -84,15 +108,16 @@ pub async fn run_dns_proxy(
 
     if let Some(sock_v6) = udp_v6 {
         let eng = engine.clone();
+        let hub_c = hub.clone();
         let sem = permits.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_udp_loop(sock_v6, eng, upstream, sem).await {
+            if let Err(e) = run_udp_loop(sock_v6, eng, hub_c, upstream, sem).await {
                 warn!("IPv6 UDP DNS loop exited: {e}");
             }
         });
     }
 
-    let res = run_udp_loop(udp_v4, engine.clone(), upstream, permits).await;
+    let res = run_udp_loop(udp_v4, engine.clone(), hub, upstream, permits).await;
     engine.set_dns_ready(false, false);
     res
 }
@@ -100,6 +125,7 @@ pub async fn run_dns_proxy(
 async fn run_udp_loop(
     socket: Arc<UdpSocket>,
     engine: ServiceEngine,
+    hub: Option<MultiUserHub>,
     fallback_upstream: SocketAddr,
     permits: Arc<tokio::sync::Semaphore>,
 ) -> std::io::Result<()> {
@@ -123,11 +149,13 @@ async fn run_udp_loop(
         let packet = buf[..len].to_vec();
         let sock = socket.clone();
         let eng = engine.clone();
+        let hub_c = hub.clone();
 
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(resp_bytes) =
-                handle_dns_packet(&eng, &packet, fallback_upstream, false).await
+                handle_dns_packet_inner(&eng, hub_c.as_ref(), &packet, fallback_upstream, false)
+                    .await
             {
                 if let Err(e) = sock.send_to(&resp_bytes, peer).await {
                     debug!("DNS UDP reply send error to {peer}: {e}");
@@ -140,6 +168,7 @@ async fn run_udp_loop(
 async fn run_tcp_loop(
     listener: TcpListener,
     engine: ServiceEngine,
+    hub: Option<MultiUserHub>,
     fallback_upstream: SocketAddr,
     permits: Arc<tokio::sync::Semaphore>,
 ) {
@@ -151,9 +180,10 @@ async fn run_tcp_loop(
                     continue;
                 };
                 let eng = engine.clone();
+                let hub_c = hub.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_tcp_client(stream, eng, fallback_upstream).await;
+                    let _ = handle_tcp_client(stream, eng, hub_c, fallback_upstream).await;
                 });
             }
             Err(e) => {
@@ -167,6 +197,7 @@ async fn run_tcp_loop(
 async fn handle_tcp_client(
     mut stream: TcpStream,
     engine: ServiceEngine,
+    hub: Option<MultiUserHub>,
     fallback_upstream: SocketAddr,
 ) -> std::io::Result<()> {
     // Support RFC 7766 persistent TCP DNS connections (multiple queries per stream).
@@ -187,7 +218,8 @@ async fn handle_tcp_client(
             _ => return Ok(()),
         }
 
-        if let Some(resp_bytes) = handle_dns_packet(&engine, &packet, fallback_upstream, true).await
+        if let Some(resp_bytes) =
+            handle_dns_packet_inner(&engine, hub.as_ref(), &packet, fallback_upstream, true).await
         {
             if resp_bytes.len() <= u16::MAX as usize {
                 let out_len = (resp_bytes.len() as u16).to_be_bytes();
@@ -270,6 +302,16 @@ async fn handle_dns_packet(
     fallback_upstream: SocketAddr,
     prefer_tcp: bool,
 ) -> Option<Vec<u8>> {
+    handle_dns_packet_inner(engine, None, packet, fallback_upstream, prefer_tcp).await
+}
+
+async fn handle_dns_packet_inner(
+    engine: &ServiceEngine,
+    hub: Option<&MultiUserHub>,
+    packet: &[u8],
+    fallback_upstream: SocketAddr,
+    prefer_tcp: bool,
+) -> Option<Vec<u8>> {
     let query = Message::from_vec(packet).ok()?;
     let queried_domain = query
         .queries()
@@ -277,9 +319,12 @@ async fn handle_dns_packet(
         .map(|q| q.name().to_utf8())
         .unwrap_or_default();
 
-    let allowed = {
-        let guard = engine.state.lock_or_recover();
-        guard.is_dns_query_allowed(&queried_domain)
+    let allowed = match hub {
+        Some(h) => h.is_dns_query_allowed(&queried_domain),
+        None => {
+            let guard = engine.state.lock_or_recover();
+            guard.is_dns_query_allowed(&queried_domain)
+        }
     };
 
     if !allowed {
@@ -348,7 +393,21 @@ async fn handle_dns_packet(
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
-            let sync_target = {
+            let sync_target = if let Some(h) = hub {
+                let origin = engine
+                    .state
+                    .lock_or_recover()
+                    .dns_cache
+                    .origin_for_domain(&queried_domain);
+                if curb_core::dns::domain_matches_any(&queried_domain, &ncsi_patterns)
+                    || origin
+                        .as_deref()
+                        .is_some_and(|o| curb_core::dns::domain_matches_any(o, &ncsi_patterns))
+                {
+                    ttl = ttl.max(600);
+                }
+                h.record_dns_resolution(&queried_domain, &cnames, &ips, ttl)
+            } else {
                 let mut guard = engine.state.lock_or_recover();
                 for (owner, target) in &cnames {
                     guard.dns_cache.record_cname(owner, &queried_domain);
@@ -724,6 +783,7 @@ mod tests {
         let loop_task = tokio::spawn(run_udp_loop(
             proxy_sock,
             engine.clone(),
+            None,
             upstream_addr,
             permits.clone(),
         ));
@@ -887,6 +947,7 @@ mod tests {
         let tcp_task = tokio::spawn(run_tcp_loop(
             proxy_listener,
             engine.clone(),
+            None,
             upstream_addr,
             permits,
         ));

@@ -3,11 +3,12 @@ use crate::engine::LockExt;
 
 #[cfg(target_os = "linux")]
 pub async fn run_linux_enforcement_loop(
-    engine: crate::engine::ServiceEngine,
+    hub: crate::multi_user::MultiUserHub,
     dns_proxy_port: u16,
     fallback_upstream: std::net::SocketAddr,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    let engine = hub.fallback_engine().clone();
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -51,22 +52,22 @@ pub async fn run_linux_enforcement_loop(
     // If Curb starts while not enforcing (e.g. after a crash/SIGKILL while enforcing
     // followed by emergency-disable or pause), purge any stale `table inet curb` so the
     // machine is never stranded offline.
-    let starts_enforcing = {
-        let guard = engine.state.lock_or_recover();
-        guard.config.mode.is_actively_enforcing(Utc::now())
-    };
+    let starts_enforcing = hub.any_enforcing(Utc::now());
     if !starts_enforcing {
         let _ = tokio::task::spawn_blocking(move || firewall.purge_all()).await;
     }
 
-    let refresh_upstreams = |eng: &crate::engine::ServiceEngine| {
+    let refresh_upstreams = |h: &crate::multi_user::MultiUserHub| {
         let mut upstreams = dns_mgr.discover_upstreams();
         if !upstreams.contains(&fallback_upstream) {
             upstreams.push(fallback_upstream);
         }
-        eng.set_upstream_dns(upstreams);
+        h.fallback_engine().set_upstream_dns(upstreams.clone());
+        for (_, eng) in h.all_tenants() {
+            eng.set_upstream_dns(upstreams.clone());
+        }
     };
-    refresh_upstreams(&engine);
+    refresh_upstreams(&hub);
 
     let mut nfqueue_stop: Option<Arc<AtomicBool>> = None;
     let mut nfqueue_ready = Arc::new(AtomicBool::new(false));
@@ -112,19 +113,26 @@ pub async fn run_linux_enforcement_loop(
         // Periodically refresh upstream DNS resolvers (and on explicit refresh events)
         // so boot-before-DHCP, Wi-Fi switches, VPN connects, and resume stay working.
         if woke_by_dns_refresh || last_upstream_refresh.elapsed() >= DNS_UPSTREAM_REFRESH {
-            refresh_upstreams(&engine);
+            refresh_upstreams(&hub);
             last_upstream_refresh = Instant::now();
         }
 
         let (should_enforce, baseline, config_version) = {
-            let mut guard = engine.state.lock_or_recover();
-            guard.dns_cache.prune_expired();
-            guard.tracked_processes.retain(|&pid, _| pid_exists(pid));
-            (
-                guard.config.mode.is_actively_enforcing(Utc::now()),
-                guard.config.baseline.clone(),
-                guard.config_version,
-            )
+            let now = Utc::now();
+            {
+                let mut guard = engine.state.lock_or_recover();
+                guard.dns_cache.prune_expired();
+                guard.tracked_processes.retain(|&pid, _| pid_exists(pid));
+            }
+            let tenants = hub.all_tenants();
+            let mut combined_ver = engine.state.lock_or_recover().config_version;
+            for (_, eng) in &tenants {
+                let mut g = eng.state.lock_or_recover();
+                g.dns_cache.prune_expired();
+                g.tracked_processes.retain(|&pid, _| pid_exists(pid));
+                combined_ver = combined_ver.wrapping_add(g.config_version);
+            }
+            (hub.any_enforcing(now), hub.effective_baseline(), combined_ver)
         };
 
         if should_enforce {
@@ -182,7 +190,7 @@ pub async fn run_linux_enforcement_loop(
                 let ready_flag = Arc::new(AtomicBool::new(false));
                 let stop_clone = stop_flag.clone();
                 let ready_clone = ready_flag.clone();
-                let eng = engine.clone();
+                let hub_clone = hub.clone();
                 let mark_arc = current_policy_mark.clone();
 
                 match std::thread::Builder::new()
@@ -194,7 +202,7 @@ pub async fn run_linux_enforcement_loop(
                             ready_clone,
                             |ctx: &PacketContext| {
                                 let policy_mark = mark_arc.load(Ordering::Acquire);
-                                evaluate_linux_packet(&eng, ctx, policy_mark)
+                                evaluate_linux_packet_for_hub(&hub_clone, ctx, policy_mark)
                             },
                         );
                         if let Err(e) = res {
@@ -474,6 +482,28 @@ fn inspect_linux_binary(
         original_filename: None,
         file_description: None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn evaluate_linux_packet_for_hub(
+    hub: &crate::multi_user::MultiUserHub,
+    ctx: &curb_nftables::PacketContext,
+    policy_ct_mark: u32,
+) -> curb_nftables::NfqueueVerdict {
+    // Route every packet to the owning OS user's isolated ServiceEngine tenant.
+    if let Some(pid) = ctx.pid {
+        if let Some(owner) = curb_games::process::pid_owner_user(pid) {
+            if let Some(user_engine) = hub.existing_engine_for_user(&owner) {
+                return evaluate_linux_packet(&user_engine, ctx, policy_ct_mark);
+            }
+            // If another human OS user has never configured Curb yet while another user has
+            // Curb active, do not apply someone else's rules to them.
+            if owner.is_human_user() && !hub.all_tenants().is_empty() {
+                return curb_nftables::NfqueueVerdict::Accept;
+            }
+        }
+    }
+    evaluate_linux_packet(hub.fallback_engine(), ctx, policy_ct_mark)
 }
 
 #[cfg(target_os = "linux")]
