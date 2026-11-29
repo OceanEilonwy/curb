@@ -12,7 +12,7 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.4.19"
+  !define PRODUCT_VERSION "0.4.20"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\..\..\target\release"
