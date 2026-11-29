@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use curb_core::adaptors::DnsManager;
-use curb_core::store::load_dns_backup;
+use curb_core::store::{clear_dns_backup, dns_backup_path, load_dns_backup};
 
 /// Windows Adapter DNS cleanup adaptor.
 #[derive(Debug, Default, Clone, Copy)]
@@ -86,8 +86,10 @@ Clear-DnsClientCache -ErrorAction SilentlyContinue
 "#,
     );
     run_powershell(&script)?;
-    if backup_file.exists() {
-        let _ = std::fs::remove_file(&backup_file);
+    let _ = clear_dns_backup(data_dir);
+    let legacy_backup_file = dns_backup_path(data_dir);
+    if legacy_backup_file.exists() {
+        let _ = std::fs::remove_file(&legacy_backup_file);
     }
     Ok(())
 }
