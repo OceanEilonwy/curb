@@ -135,8 +135,7 @@ try {
 
     Assert-True (Test-Path $expectedBin) "curb-service.exe copied to ProgramData\Curb\bin"
     Assert-True (Test-Path (Join-Path $BinDir "curb-cli.exe")) "curb-cli.exe copied to ProgramData\Curb\bin"
-    Assert-True (Test-Path (Join-Path $DataDir "config.json")) "config.json migrated to ProgramData\Curb"
-    Assert-True (Test-Path (Join-Path $DataDir "auth.json")) "auth.json migrated to ProgramData\Curb"
+    Assert-True (Test-Path (Join-Path $DataDir "curb.db")) "curb.db migrated to ProgramData\Curb"
 
     $acl = Get-Acl $DataDir
     Assert-True ($acl.AreAccessRulesProtected) "ProgramData\Curb disables inherited ACLs"
