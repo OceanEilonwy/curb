@@ -26,7 +26,7 @@ mod runtime {
     use tracing::{info, warn};
     use uuid::Uuid;
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, BOOLEAN, FILETIME, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::NetworkManagement::IpHelper::{
         CancelMibChangeNotify2, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW,
         MIB_NOTIFICATION_TYPE,
@@ -88,7 +88,7 @@ mod runtime {
                     AF_UNSPEC,
                     Some(callback),
                     Some(raw_ptr as *const std::ffi::c_void),
-                    BOOLEAN(0),
+                    false,
                     &mut handle,
                 )
             };

@@ -258,7 +258,7 @@ async fn run_windows_pipe_server(
         fn drop(&mut self) {
             if !self.raw.0.is_null() {
                 unsafe {
-                    let _ = LocalFree(HLOCAL(self.raw.0));
+                    let _ = LocalFree(Some(HLOCAL(self.raw.0)));
                 }
             }
         }

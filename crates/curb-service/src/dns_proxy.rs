@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use curb_core::ipc::BlockedEvent;
-use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -253,10 +253,8 @@ pub async fn prewarm_ncsi_dns(engine: &ServiceEngine, fallback_upstream: SocketA
         let Ok(name) = Name::from_utf8(*host) else {
             continue;
         };
-        let mut msg = Message::new();
-        msg.set_id(0x4355u16.wrapping_add(idx as u16));
-        msg.set_message_type(MessageType::Query);
-        msg.set_recursion_desired(true);
+        let mut msg = Message::new(0x4355u16.wrapping_add(idx as u16), MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
         msg.add_query(Query::query(name, *rtype));
         if let Ok(packet) = msg.to_vec() {
             let _ = handle_dns_packet(engine, &packet, fallback_upstream, false).await;
@@ -285,10 +283,8 @@ pub async fn prewarm_linux_connectivity_dns(engine: &ServiceEngine, fallback_ups
         let Ok(name) = Name::from_utf8(host.as_str()) else {
             continue;
         };
-        let mut msg = Message::new();
-        msg.set_id(0x4360u16.wrapping_add(idx as u16));
-        msg.set_message_type(MessageType::Query);
-        msg.set_recursion_desired(true);
+        let mut msg = Message::new(0x4360u16.wrapping_add(idx as u16), MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
         msg.add_query(Query::query(name, *rtype));
         if let Ok(packet) = msg.to_vec() {
             let _ = handle_dns_packet(engine, &packet, fallback_upstream, false).await;
@@ -314,7 +310,7 @@ async fn handle_dns_packet_inner(
 ) -> Option<Vec<u8>> {
     let query = Message::from_vec(packet).ok()?;
     let queried_domain = query
-        .queries()
+        .queries
         .first()
         .map(|q| q.name().to_utf8())
         .unwrap_or_default();
@@ -349,13 +345,10 @@ async fn handle_dns_packet_inner(
                 is_steam_community,
             });
         }
-        let mut reply = Message::new();
-        reply.set_id(query.id());
-        reply.set_message_type(MessageType::Response);
-        reply.set_recursion_desired(query.recursion_desired());
-        reply.set_recursion_available(true);
-        reply.set_response_code(ResponseCode::Refused);
-        for q in query.queries() {
+        let mut reply = Message::error_msg(query.metadata.id, query.metadata.op_code, ResponseCode::Refused);
+        reply.metadata.recursion_desired = query.metadata.recursion_desired;
+        reply.metadata.recursion_available = true;
+        for q in &query.queries {
             reply.add_query(q.clone());
         }
         return reply.to_vec().ok();
@@ -369,22 +362,20 @@ async fn handle_dns_packet_inner(
         let mut ips = Vec::new();
         let mut cnames = Vec::new();
         let mut min_ttl = u32::MAX;
-        for ans in resp_msg.answers() {
-            if let Some(rdata) = ans.data() {
-                match rdata {
-                    RData::A(a) => {
-                        ips.push(IpAddr::V4(a.0));
-                        min_ttl = min_ttl.min(ans.ttl());
-                    }
-                    RData::AAAA(aaaa) => {
-                        ips.push(IpAddr::V6(aaaa.0));
-                        min_ttl = min_ttl.min(ans.ttl());
-                    }
-                    RData::CNAME(cname) => {
-                        cnames.push((ans.name().to_utf8(), cname.0.to_utf8()));
-                    }
-                    _ => {}
+        for ans in &resp_msg.answers {
+            match &ans.data {
+                RData::A(a) => {
+                    ips.push(IpAddr::V4(a.0));
+                    min_ttl = min_ttl.min(ans.ttl);
                 }
+                RData::AAAA(aaaa) => {
+                    ips.push(IpAddr::V6(aaaa.0));
+                    min_ttl = min_ttl.min(ans.ttl);
+                }
+                RData::CNAME(cname) => {
+                    cnames.push((ans.name.to_utf8(), cname.0.to_utf8()));
+                }
+                _ => {}
             }
         }
         if (!ips.is_empty() || !cnames.is_empty()) && !queried_domain.is_empty() {
@@ -486,7 +477,7 @@ async fn forward_to_upstreams(
             }
         } else if let Some(resp) = resp_opt {
             let is_positive = Message::from_vec(&resp)
-                .map(|m| m.response_code() == ResponseCode::NoError)
+                .map(|m| m.metadata.response_code == ResponseCode::NoError)
                 .unwrap_or(false);
             if is_positive || primary_done {
                 set.abort_all();
@@ -509,7 +500,7 @@ async fn forward_one(
     }
     let resp = forward_udp(packet, upstream, timeout).await?;
     if let Ok(parsed) = Message::from_vec(&resp) {
-        if parsed.truncated() {
+        if parsed.metadata.truncation {
             if let Some(tcp_resp) = forward_tcp(packet, upstream, timeout).await {
                 return Some(tcp_resp);
             }
@@ -620,12 +611,10 @@ mod tests {
             let mut buf = [0u8; 2048];
             while let Ok((len, peer)) = mock_upstream.recv_from(&mut buf).await {
                 if let Ok(req) = Message::from_vec(&buf[..len]) {
-                    let mut resp = Message::new();
-                    resp.set_id(req.id());
-                    resp.set_message_type(MessageType::Response);
-                    resp.set_recursion_desired(true);
-                    resp.set_recursion_available(true);
-                    for q in req.queries() {
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.metadata.recursion_desired = true;
+                    resp.metadata.recursion_available = true;
+                    for q in &req.queries {
                         resp.add_query(q.clone());
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
@@ -641,9 +630,7 @@ mod tests {
         });
 
         // Allowed NCSI query should forward, return IP, and populate dns_cache.
-        let mut allowed_q = Message::new();
-        allowed_q.set_id(0x1234);
-        allowed_q.set_message_type(MessageType::Query);
+        let mut allowed_q = Message::new(0x1234, MessageType::Query, OpCode::Query);
         allowed_q.add_query(Query::query(
             Name::from_utf8("www.msftconnecttest.com.").unwrap(),
             RecordType::A,
@@ -652,7 +639,7 @@ mod tests {
             .await
             .expect("allowed DNS response");
         let parsed = Message::from_vec(&allowed_resp).unwrap();
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
+        assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
         {
             let guard = engine.state.lock_or_recover();
             assert_eq!(
@@ -662,9 +649,7 @@ mod tests {
         }
 
         // Blocked domain should return REFUSED without hitting upstream.
-        let mut blocked_q = Message::new();
-        blocked_q.set_id(0x5678);
-        blocked_q.set_message_type(MessageType::Query);
+        let mut blocked_q = Message::new(0x5678, MessageType::Query, OpCode::Query);
         blocked_q.add_query(Query::query(
             Name::from_utf8("example.com.").unwrap(),
             RecordType::A,
@@ -673,7 +658,7 @@ mod tests {
             .await
             .expect("refused DNS response");
         let parsed_blocked = Message::from_vec(&blocked_resp).unwrap();
-        assert_eq!(parsed_blocked.response_code(), ResponseCode::Refused);
+        assert_eq!(parsed_blocked.metadata.response_code, ResponseCode::Refused);
 
         mock_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -691,12 +676,10 @@ mod tests {
             let mut buf = [0u8; 2048];
             while let Ok((len, peer)) = mock_upstream.recv_from(&mut buf).await {
                 if let Ok(req) = Message::from_vec(&buf[..len]) {
-                    let mut resp = Message::new();
-                    resp.set_id(req.id());
-                    resp.set_message_type(MessageType::Response);
-                    resp.set_recursion_desired(true);
-                    resp.set_recursion_available(true);
-                    for q in req.queries() {
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.metadata.recursion_desired = true;
+                    resp.metadata.recursion_available = true;
+                    for q in &req.queries {
                         resp.add_query(q.clone());
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
@@ -722,9 +705,7 @@ mod tests {
             eng_bg.mark_wfp_dns_applied(ver);
         });
 
-        let mut q = Message::new();
-        q.set_id(0x2222);
-        q.set_message_type(MessageType::Query);
+        let mut q = Message::new(0x2222, MessageType::Query, OpCode::Query);
         q.add_query(Query::query(
             Name::from_utf8("store.steampowered.com.").unwrap(),
             RecordType::A,
@@ -738,7 +719,7 @@ mod tests {
             "handle_dns_packet returned before WFP filters were marked applied"
         );
         let parsed = Message::from_vec(&resp).unwrap();
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
+        assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
 
         sync_task.await.unwrap();
         mock_task.abort();
@@ -757,12 +738,10 @@ mod tests {
             while let Ok((len, peer)) = mock_upstream.recv_from(&mut buf).await {
                 if let Ok(req) = Message::from_vec(&buf[..len]) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    let mut resp = Message::new();
-                    resp.set_id(req.id());
-                    resp.set_message_type(MessageType::Response);
-                    resp.set_recursion_desired(true);
-                    resp.set_recursion_available(true);
-                    for q in req.queries() {
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.metadata.recursion_desired = true;
+                    resp.metadata.recursion_available = true;
+                    for q in &req.queries {
                         resp.add_query(q.clone());
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
@@ -788,9 +767,7 @@ mod tests {
             permits.clone(),
         ));
 
-        let mut q = Message::new();
-        q.set_id(0x3333);
-        q.set_message_type(MessageType::Query);
+        let mut q = Message::new(0x3333, MessageType::Query, OpCode::Query);
         q.add_query(Query::query(
             Name::from_utf8("store.steampowered.com.").unwrap(),
             RecordType::A,
@@ -827,7 +804,7 @@ mod tests {
             .expect("proxy reply timeout")
             .expect("proxy recv");
         let parsed = Message::from_vec(&resp_buf[..n]).unwrap();
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
+        assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
 
         loop_task.abort();
         mock_task.abort();
@@ -844,11 +821,9 @@ mod tests {
             if let Ok((len, peer)) = primary_sock.recv_from(&mut buf).await {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if let Ok(req) = Message::from_vec(&buf[..len]) {
-                    let mut resp = Message::new();
-                    resp.set_id(req.id());
-                    resp.set_message_type(MessageType::Response);
-                    resp.set_response_code(ResponseCode::NoError);
-                    for q in req.queries() {
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    for q in &req.queries {
                         resp.add_query(q.clone());
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
@@ -870,11 +845,8 @@ mod tests {
             let mut buf = [0u8; 2048];
             if let Ok((len, peer)) = fallback_sock.recv_from(&mut buf).await {
                 if let Ok(req) = Message::from_vec(&buf[..len]) {
-                    let mut resp = Message::new();
-                    resp.set_id(req.id());
-                    resp.set_message_type(MessageType::Response);
-                    resp.set_response_code(ResponseCode::NXDomain);
-                    for q in req.queries() {
+                    let mut resp = Message::error_msg(req.metadata.id, req.metadata.op_code, ResponseCode::NXDomain);
+                    for q in &req.queries {
                         resp.add_query(q.clone());
                     }
                     if let Ok(bytes) = resp.to_vec() {
@@ -884,9 +856,7 @@ mod tests {
             }
         });
 
-        let mut q = Message::new();
-        q.set_id(0x7777);
-        q.set_message_type(MessageType::Query);
+        let mut q = Message::new(0x7777, MessageType::Query, OpCode::Query);
         q.add_query(Query::query(
             Name::from_utf8("mybox.tailnet.ts.net.").unwrap(),
             RecordType::A,
@@ -896,8 +866,8 @@ mod tests {
             .await
             .expect("primary upstream response");
         let parsed = Message::from_vec(&resp).unwrap();
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
-        assert_eq!(parsed.answers().len(), 1);
+        assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(parsed.answers.len(), 1);
 
         primary_task.abort();
         fallback_task.abort();
@@ -919,10 +889,8 @@ mod tests {
                         let mut p = vec![0u8; len];
                         if s.read_exact(&mut p).await.is_ok() {
                             if let Ok(req) = Message::from_vec(&p) {
-                                let mut resp = Message::new();
-                                resp.set_id(req.id());
-                                resp.set_message_type(MessageType::Response);
-                                for q in req.queries() {
+                                let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                                for q in &req.queries {
                                     resp.add_query(q.clone());
                                     resp.add_answer(Record::from_rdata(
                                         q.name().clone(),
@@ -954,9 +922,7 @@ mod tests {
 
         let mut client = TcpStream::connect(proxy_addr).await.unwrap();
         for id in [0x1111u16, 0x2222u16] {
-            let mut q = Message::new();
-            q.set_id(id);
-            q.set_message_type(MessageType::Query);
+            let mut q = Message::new(id, MessageType::Query, OpCode::Query);
             q.add_query(Query::query(
                 Name::from_utf8("store.steampowered.com.").unwrap(),
                 RecordType::A,
@@ -971,8 +937,8 @@ mod tests {
             let mut rbuf = vec![0u8; rlen];
             client.read_exact(&mut rbuf).await.unwrap();
             let parsed = Message::from_vec(&rbuf).unwrap();
-            assert_eq!(parsed.id(), id);
-            assert_eq!(parsed.response_code(), ResponseCode::NoError);
+            assert_eq!(parsed.metadata.id, id);
+            assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
         }
 
         tcp_task.abort();

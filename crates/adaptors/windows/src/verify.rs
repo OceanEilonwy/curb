@@ -152,7 +152,7 @@ fn read_pe_version_info(wide_path: &[u16]) -> (Option<String>, Option<String>, O
         let mut buf = vec![0u8; size as usize];
         if GetFileVersionInfoW(
             PCWSTR(wide_path.as_ptr()),
-            0,
+            Some(0),
             size,
             buf.as_mut_ptr() as *mut _,
         )
@@ -266,7 +266,7 @@ fn read_signer_certificate(wide_path: &[u16], trusted: bool) -> Option<Signature
     unsafe {
         let _ = CryptMsgClose(Some(msg));
         if !store.is_invalid() {
-            let _ = CertCloseStore(store, 0);
+            let _ = CertCloseStore(Some(store), 0);
         }
     }
     result

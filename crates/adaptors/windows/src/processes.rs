@@ -3,8 +3,8 @@ use std::path::Path;
 
 use curb_core::adaptors::{BinaryVerifier, ProcessDiscoverer};
 use curb_core::ipc::{BlockedEvent, RunningAppInfo};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -220,7 +220,7 @@ fn enum_visible_window_pids() -> HashSet<u32> {
         if class_len > 0 {
             let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
             if class_name == "ApplicationFrameWindow" {
-                let _ = EnumChildWindows(hwnd, Some(uwp_child_cb), lparam);
+                let _ = EnumChildWindows(Some(hwnd), Some(uwp_child_cb), lparam);
             }
         }
 

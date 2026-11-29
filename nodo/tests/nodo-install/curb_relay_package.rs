@@ -27,15 +27,15 @@ fn the_manifest_passes_feed_validation_and_names_its_files() {
     assert!(m.needs.is_empty(), "curb-relay needs no other service");
     assert!(m.storage.encrypted, "backup blobs are stored in encrypted storage");
     assert_eq!(m.network.outbound, Outbound::None, "curb-relay makes no outbound connections");
-    assert_eq!(m.web[0].upstream, "127.0.0.1:8443");
+    assert_eq!(m.web[0].upstream, "127.0.0.1:8448");
     assert!(
-        m.exec.windows(2).any(|w| w == ["--listen", "127.0.0.1:8443"]),
+        m.exec.windows(2).any(|w| w == ["--listen", "127.0.0.1:8448"]),
         "loopback only"
     );
     assert_eq!(
         m.health,
         Some(HealthCheck::Http {
-            url: "http://127.0.0.1:8443/health".into()
+            url: "http://127.0.0.1:8448/health".into()
         })
     );
     let p = Permissions::of(&m, &[]);
@@ -93,7 +93,7 @@ fn launch(env: &[(&str, &str)]) -> (bool, String, String) {
     command
         .arg(bin.join("curb-relay"))
         .arg("--listen")
-        .arg("127.0.0.1:8443");
+        .arg("127.0.0.1:8448");
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -117,14 +117,14 @@ fn the_launcher_maps_settings_onto_relay_options() {
     assert_eq!(
         out,
         "arg:--max-backup-bytes\narg:2097152\narg:--backup-dir\narg:$HOME/backups\n\
-         arg:--listen\narg:127.0.0.1:8443\nnodo:0\n"
+         arg:--listen\narg:127.0.0.1:8448\nnodo:0\n"
     );
 
     let (ok, out, err) = launch(&[("NODO_ENABLE_BACKUP", "false")]);
     assert!(ok, "{err}");
     assert_eq!(
         out,
-        "arg:--no-backup\narg:--listen\narg:127.0.0.1:8443\nnodo:0\n"
+        "arg:--no-backup\narg:--listen\narg:127.0.0.1:8448\nnodo:0\n"
     );
 }
 

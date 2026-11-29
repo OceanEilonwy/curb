@@ -1,8 +1,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
+use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
 
 use crate::identity::PeerIdentity;
 use crate::{P2pError, Result};
@@ -23,11 +22,11 @@ pub fn encrypt_for_peer(
     let key = derive_session_key(my_id, their_peer_id)?;
     let cipher = XChaCha20Poly1305::new((&key).into());
     let mut nonce_bytes = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    rand::fill(&mut nonce_bytes);
+    let nonce = XNonce::from(nonce_bytes);
 
     let ct = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(&nonce, plaintext)
         .map_err(|_| P2pError::Crypto("E2E encryption failed".into()))?;
     let mut combined = Vec::with_capacity(24 + ct.len());
     combined.extend_from_slice(&nonce_bytes);
@@ -50,9 +49,12 @@ pub fn decrypt_from_peer(
     let (nonce_bytes, ct) = raw.split_at(24);
     let key = derive_session_key(my_id, their_peer_id)?;
     let cipher = XChaCha20Poly1305::new((&key).into());
-    let nonce = XNonce::from_slice(nonce_bytes);
+    let nonce_arr: [u8; 24] = nonce_bytes
+        .try_into()
+        .map_err(|_| P2pError::Crypto("Invalid payload nonce".into()))?;
+    let nonce = XNonce::from(nonce_arr);
 
     cipher
-        .decrypt(nonce, ct)
+        .decrypt(&nonce, ct)
         .map_err(|_| P2pError::Crypto("E2E decryption/authentication failed".into()))
 }
