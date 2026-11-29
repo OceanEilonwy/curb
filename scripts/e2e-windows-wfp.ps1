@@ -492,12 +492,12 @@ try {
     $backupContent = ""
     $py = Get-Command python -ErrorAction SilentlyContinue
     if ($py) {
-        $backupContent = & $py.Source -c "import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); row = conn.execute(\"SELECT value FROM kv_store WHERE key = 'dns_backup'\").fetchone(); print(row[0] if row else '')" $dbPath
+        $backupContent = (& $py.Source -c "import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); row = conn.execute('SELECT value FROM kv_store WHERE key = ?', ('dns_backup',)).fetchone(); print(row[0] if row else '')" $dbPath | Out-String)
     } else {
         $walPath = "$dbPath-wal"
         $backupContent = (Get-Content $dbPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $walPath -Raw -ErrorAction SilentlyContinue)
     }
-    Assert-True ($backupContent -match [Regex]::Escape($VirtualAdapterCanaryDns)) "curb.db dns_backup captured virtual adapter canary DNS ($VirtualAdapterCanaryDns)"
+    Assert-True ([bool]($backupContent -match [Regex]::Escape($VirtualAdapterCanaryDns))) "curb.db dns_backup captured virtual adapter canary DNS ($VirtualAdapterCanaryDns)"
 
     # -------------------------------------------------------------------------
     # Stage 2: WFP Default-Deny Enforcement, Telemetry, and Loopback Baseline

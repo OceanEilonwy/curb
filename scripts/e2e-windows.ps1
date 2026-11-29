@@ -393,25 +393,27 @@ try {
     # Stage 6 (Optional): NSIS Silent Install & Uninstall Hook Verification
     # -------------------------------------------------------------------------
     if ($SetupExePath) {
-        Write-Step "Stage 6: Testing NSIS per-user installer and post-uninstall cleanup hook"
-        $installDir = Join-Path $env:LOCALAPPDATA "Curb"
+        Write-Step "Stage 6: Testing NSIS all-users installer and post-uninstall cleanup hook"
+        $installDir = Join-Path $env:ProgramFiles "Curb"
+        $localDataDir = Join-Path $env:LOCALAPPDATA "Curb"
         $instProc = Start-Process -FilePath $SetupExePath -ArgumentList "/S" -Wait -PassThru
         Assert-True ($instProc.ExitCode -eq 0) "NSIS installer completed silently (exit 0)"
 
-        Assert-True (Test-Path (Join-Path $installDir "curb-app.exe")) "curb-app.exe installed in %LOCALAPPDATA%\Curb"
+        Assert-True (Test-Path (Join-Path $installDir "curb-app.exe")) "curb-app.exe installed in Program Files\Curb"
         $bundledCli = Join-Path $installDir "resources\curb-cli.exe"
         $bundledSvc = Join-Path $installDir "resources\curb-service.exe"
         Assert-True (Test-Path $bundledCli) "Bundled curb-cli.exe present in NSIS resources"
         Assert-True (Test-Path $bundledSvc) "Bundled curb-service.exe present in NSIS resources"
 
         # Seed Standard Mode artifacts to verify hooks.nsh cleans them up on uninstall
+        if (-not (Test-Path $localDataDir)) { New-Item -ItemType Directory -Force -Path $localDataDir | Out-Null }
         $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
         if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
         $inetKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
         Set-ItemProperty -Path $runKey -Name "Curb" -Value "`"$(Join-Path $installDir 'curb-app.exe')`""
         Set-ItemProperty -Path $inetKey -Name "ProxyEnable" -Value 1 -Type DWord
         Set-ItemProperty -Path $inetKey -Name "ProxyServer" -Value "127.0.0.1:48921"
-        Set-Content -Path (Join-Path $installDir "standard_mode.flag") -Value "standard"
+        Set-Content -Path (Join-Path $localDataDir "standard_mode.flag") -Value "standard"
 
         Get-Process -Name "curb-app" -ErrorAction SilentlyContinue | Stop-Process -Force
         $uninstaller = Join-Path $installDir "uninstall.exe"
@@ -421,7 +423,7 @@ try {
         Assert-True ($uninstProc.ExitCode -eq 0) "NSIS uninstaller completed silently (exit 0)"
 
         Assert-True (-not (Test-Path (Join-Path $installDir "curb-app.exe"))) "curb-app.exe removed by uninstaller"
-        Assert-True (-not (Test-Path (Join-Path $installDir "standard_mode.flag"))) "NSIS hook removed standard_mode.flag"
+        Assert-True (-not (Test-Path (Join-Path $localDataDir "standard_mode.flag"))) "NSIS hook removed standard_mode.flag"
         $runVal = (Get-Item -Path $runKey).GetValue("Curb", $null)
         Assert-True ($null -eq $runVal) "NSIS hook removed HKCU\...\Run\Curb"
         $proxyEnable = (Get-Item -Path $inetKey).GetValue("ProxyEnable", $null)
