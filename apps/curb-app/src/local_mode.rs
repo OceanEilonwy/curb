@@ -223,6 +223,14 @@ impl LocalStandardRuntime {
                             .unwrap_or(7200)
                     })
                     .unwrap_or(0);
+                let awareness = if guard.config.presence_accounts.has_any_connected() {
+                    fc.as_ref()
+                        .map(|i| i.awareness)
+                        .unwrap_or(curb_core::playtime::AwarenessLevel::ProcessOnly)
+                } else {
+                    curb_core::playtime::AwarenessLevel::ProcessOnly
+                };
+                let first_class = awareness.is_presence_aware();
                 Some(curb_core::playtime::PlaytimeRuleStatus {
                     rule_id: r.id,
                     chip_state: curb_core::playtime::PlaytimeChipState::Playing,
@@ -234,9 +242,9 @@ impl LocalStandardRuntime {
                     remaining_today_secs: daily_secs,
                     used_today_secs: 0,
                     overtime_debt_secs: 0,
-                    first_class: fc.is_some()
-                        && guard.config.presence_accounts.has_any_connected(),
-                    detector_name: if guard.config.presence_accounts.has_any_connected() {
+                    first_class,
+                    awareness,
+                    detector_name: if first_class {
                         fc.map(|i| i.plugin_name.to_string())
                     } else {
                         None

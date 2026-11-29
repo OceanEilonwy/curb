@@ -4,15 +4,32 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use curb_core::config::ExecutableMatcher;
-use curb_core::playtime::{PlaytimeChipState, PlaytimeRuleStatus};
+use curb_core::playtime::{AwarenessLevel, PlaytimeChipState, PlaytimeRuleStatus};
 use curb_core::user::OsUserKey;
 use curb_games::process::{find_matching_pids_for_user, steam_root_for_user};
-use curb_games::{DetectorRegistry, MatchState, PresenceConfig, PresencePoller};
+use curb_games::{DetectorRegistry, GameState, PresenceConfig, PresencePoller};
 use tracing::info;
 use uuid::Uuid;
 
 use crate::engine::{LockExt, ServiceEngine};
 use crate::multi_user::MultiUserHub;
+
+/// Maps `(awareness, state)` to `(protected, confident)` for playtime cutoff decisions.
+///
+/// - `MatchAware`: `Match` -> `(true, true)`, `Lobby | Menu` -> `(false, true)`, `Unknown` -> `(false, false)`
+/// - `LobbyAware`: `Match | Lobby` -> `(true, true)`, `Menu` -> `(false, true)`, `Unknown` -> `(false, false)`
+/// - `ProcessOnly`: `_` -> `(false, false)`
+pub fn evaluate_awareness(awareness: AwarenessLevel, state: GameState) -> (bool, bool) {
+    match (awareness, state) {
+        (AwarenessLevel::MatchAware, GameState::Match) => (true, true),
+        (AwarenessLevel::MatchAware, GameState::Lobby | GameState::Menu) => (false, true),
+        (AwarenessLevel::MatchAware, GameState::Unknown) => (false, false),
+        (AwarenessLevel::LobbyAware, GameState::Match | GameState::Lobby) => (true, true),
+        (AwarenessLevel::LobbyAware, GameState::Menu) => (false, true),
+        (AwarenessLevel::LobbyAware, GameState::Unknown) => (false, false),
+        (AwarenessLevel::ProcessOnly, _) => (false, false),
+    }
+}
 
 struct TenantPlaytimeState {
     registry: DetectorRegistry,
@@ -173,10 +190,18 @@ where
     for (rule_id, rule_name, rule_enabled, exe_hint, app_id_opt, install_dir, limit_opt) in
         rule_infos
     {
-        let first_class_info = app_id_opt.and_then(|id| st.registry.info(id));
-        let first_class = first_class_info.is_some() && presence_connected;
+        let detector_info = app_id_opt.and_then(|id| st.registry.info(id));
+        let awareness = if presence_connected {
+            detector_info
+                .as_ref()
+                .map(|i| i.awareness)
+                .unwrap_or(AwarenessLevel::ProcessOnly)
+        } else {
+            AwarenessLevel::ProcessOnly
+        };
+        let first_class = awareness.is_presence_aware();
         let detector_name = if first_class {
-            first_class_info.as_ref().map(|i| i.plugin_name.to_string())
+            detector_info.as_ref().map(|i| i.plugin_name.to_string())
         } else {
             None
         };
@@ -196,6 +221,7 @@ where
                         used_today_secs: 0,
                         overtime_debt_secs: 0,
                         first_class,
+                        awareness,
                         detector_name,
                         live_telemetry: None,
                     },
@@ -209,14 +235,14 @@ where
         if !exe_hint.is_empty() {
             exe_hints.push(exe_hint.as_str());
         }
-        if let Some(info) = &first_class_info {
+        if let Some(info) = &detector_info {
             exe_hints.extend_from_slice(info.exe_hints);
         }
 
         let pids = find_pids(install_dir.as_deref(), &exe_hints, owner_key);
         let is_running = !pids.is_empty();
 
-        let (in_match, confident_match_aware, live_telemetry) = if is_running {
+        let (protected, confident, live_telemetry) = if is_running {
             if let Some(app_id) = app_id_opt {
                 if first_class && st.registry.is_first_class(app_id) {
                     // Silently refresh THIS user's Xbox Live XSTS token if connected and expiring.
@@ -256,6 +282,14 @@ where
                     if let Some(id) = presence_accounts.steam_id64 {
                         presence_cfg.steam_id64 = Some(id);
                     }
+                    if let Some(key) = presence_accounts
+                        .steam_api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        presence_cfg.steam_api_key = Some(key.to_string());
+                    }
                     if let Some(ref xuid) = presence_accounts.xbox_xuid {
                         presence_cfg.xbox_xuid = Some(xuid.clone());
                     }
@@ -265,12 +299,11 @@ where
 
                     let snap = st.poller.poll(app_id, pids, &presence_cfg).await;
                     if let Some(detector) = st.registry.get_mut(app_id) {
+                        let info = detector.info();
                         let det = detector.detect(&snap);
-                        match det.state {
-                            MatchState::InMatch => (true, true, Some(det.reason)),
-                            MatchState::LobbyOrMenu => (false, true, Some(det.reason)),
-                            MatchState::Unknown => (false, false, Some(det.reason)),
-                        }
+                        let (is_protected, is_confident) =
+                            evaluate_awareness(info.awareness, det.state);
+                        (is_protected, is_confident, Some(det.reason))
                     } else {
                         (false, false, None)
                     }
@@ -315,8 +348,8 @@ where
                 rule_id,
                 &limit,
                 delta_secs,
-                in_match,
-                confident_match_aware,
+                protected,
+                confident,
                 now_local,
             )
         } else {
@@ -371,6 +404,7 @@ where
                 used_today_secs,
                 overtime_debt_secs,
                 first_class,
+                awareness,
                 detector_name,
                 live_telemetry,
             },
@@ -402,17 +436,22 @@ mod e2e_tests {
     use tokio::net::TcpListener;
 
     const HALO_MCC_APP_ID: u32 = 976_730;
+    const ASTRO_PARTY_APP_ID: u32 = 4_178_190;
     const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
 
     #[derive(Default)]
     struct FakePresenceState {
         xbox_rich_presence: Option<String>,
         steam_rich_presence: Option<String>,
+        steam_summary_app_id: Option<u32>,
+        steam_summary_game_name: Option<String>,
+        steam_summary_lobby_id: Option<String>,
+        steam_summary_server_ip: Option<String>,
         requests: Vec<(String, String)>, // (request_line, headers)
     }
 
-    /// Spawns a local HTTP server emulating both Xbox Live Presence and Steam Community
-    /// Miniprofile JSON endpoints so E2E tests exercise real HTTP polling and header auth.
+    /// Spawns a local HTTP server emulating Xbox Live Presence, Steam Community Miniprofile,
+    /// and Steam Web API `GetPlayerSummaries` endpoints so E2E tests exercise real HTTP polling.
     async fn spawn_fake_presence_server(
         state: Arc<Mutex<FakePresenceState>>,
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -466,6 +505,40 @@ mod e2e_tests {
                                 .to_string(),
                                 None => r#"{"persona_name":"TestPlayer"}"#.to_string(),
                             })
+                        } else if path.starts_with("/ISteamUser/GetPlayerSummaries/v2/") {
+                            let mut player = serde_json::Map::new();
+                            if let Some(app_id) = st.steam_summary_app_id {
+                                player.insert(
+                                    "gameid".to_string(),
+                                    serde_json::Value::String(app_id.to_string()),
+                                );
+                            }
+                            if let Some(ref name) = st.steam_summary_game_name {
+                                player.insert(
+                                    "gameextrainfo".to_string(),
+                                    serde_json::Value::String(name.clone()),
+                                );
+                            }
+                            if let Some(ref lobby) = st.steam_summary_lobby_id {
+                                player.insert(
+                                    "lobbysteamid".to_string(),
+                                    serde_json::Value::String(lobby.clone()),
+                                );
+                            }
+                            if let Some(ref ip) = st.steam_summary_server_ip {
+                                player.insert(
+                                    "gameserverip".to_string(),
+                                    serde_json::Value::String(ip.clone()),
+                                );
+                            }
+                            Some(
+                                serde_json::json!({
+                                    "response": {
+                                        "players": [serde_json::Value::Object(player)]
+                                    }
+                                })
+                                .to_string(),
+                            )
                         } else {
                             None
                         }
@@ -518,6 +591,89 @@ mod e2e_tests {
         }
     }
 
+    fn make_astro_party_rule(rule_id: Uuid, daily_minutes: u32, max_overtime_minutes: u32) -> Rule {
+        Rule {
+            id: rule_id,
+            name: "Astro Party EX".into(),
+            enabled: true,
+            matcher: ExecutableMatcher::SteamGame {
+                app_id: ASTRO_PARTY_APP_ID,
+                install_dir: "/games/AstroPartyEX".into(),
+                verification: VerificationMethod::Hash {
+                    sha256: "astro-sha".into(),
+                    filename_hint: "AstroPartyEX.exe".into(),
+                },
+            },
+            network: NetworkPolicy::default(),
+            subprocesses: SubprocessPolicy::Disabled,
+            exe_hint: "AstroPartyEX.exe".into(),
+            exe_path: Some("/games/AstroPartyEX/AstroPartyEX.exe".into()),
+            playtime_limit: Some(PlaytimeLimitConfig {
+                enabled: true,
+                budget: PlaytimeBudget::Daily {
+                    hours: daily_minutes as f32 / 60.0,
+                },
+                wait_for_match_end: true,
+                max_overtime_minutes,
+                carry_over_debt: true,
+                ..PlaytimeLimitConfig::default()
+            }),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn evaluate_awareness_truth_table() {
+        // MatchAware: Match protected; Lobby & Menu cut; Unknown falls back.
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::MatchAware, GameState::Match),
+            (true, true)
+        );
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::MatchAware, GameState::Lobby),
+            (false, true)
+        );
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::MatchAware, GameState::Menu),
+            (false, true)
+        );
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::MatchAware, GameState::Unknown),
+            (false, false)
+        );
+
+        // LobbyAware: Match & Lobby protected; Menu cut; Unknown falls back.
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::LobbyAware, GameState::Match),
+            (true, true)
+        );
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::LobbyAware, GameState::Lobby),
+            (true, true)
+        );
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::LobbyAware, GameState::Menu),
+            (false, true)
+        );
+        assert_eq!(
+            evaluate_awareness(AwarenessLevel::LobbyAware, GameState::Unknown),
+            (false, false)
+        );
+
+        // ProcessOnly: always (false, false).
+        for state in [
+            GameState::Match,
+            GameState::Lobby,
+            GameState::Menu,
+            GameState::Unknown,
+        ] {
+            assert_eq!(
+                evaluate_awareness(AwarenessLevel::ProcessOnly, state),
+                (false, false)
+            );
+        }
+    }
+
     fn snapshot_status(engine: &ServiceEngine, rule_id: Uuid) -> PlaytimeRuleStatus {
         match engine.handle_request(IpcRequest::GetSnapshot) {
             IpcResponse::Snapshot { data } => data
@@ -551,8 +707,7 @@ mod e2e_tests {
 
         let fake_state = Arc::new(Mutex::new(FakePresenceState {
             xbox_rich_presence: Some("Halo 3: Team Slayer on Guardian".into()),
-            steam_rich_presence: None,
-            requests: Vec::new(),
+            ..Default::default()
         }));
         let (base_url, server_handle) = spawn_fake_presence_server(fake_state.clone()).await;
         let base_cfg = PresenceConfig {
@@ -571,6 +726,7 @@ mod e2e_tests {
         //    and must NOT make any external presence requests.
         let status_disconnected = snapshot_status(&eng, rule_id);
         assert!(!status_disconnected.first_class);
+        assert_eq!(status_disconnected.awareness, AwarenessLevel::ProcessOnly);
         assert!(status_disconnected.detector_name.is_none());
 
         let _ = tick_tenant_playtime(
@@ -598,10 +754,12 @@ mod e2e_tests {
                 xbox_xsts_expires_at: Some(future_expiry),
                 steam_id64: None,
                 steam_display_name: None,
+                steam_api_key: None,
             },
         });
         let status_connected = snapshot_status(&eng, rule_id);
         assert!(status_connected.first_class);
+        assert_eq!(status_connected.awareness, AwarenessLevel::MatchAware);
         assert!(status_connected
             .detector_name
             .as_deref()
@@ -711,9 +869,8 @@ mod e2e_tests {
 
         let fake_steam_id64 = STEAM_ID64_BASE + 123456;
         let fake_state = Arc::new(Mutex::new(FakePresenceState {
-            xbox_rich_presence: None,
             steam_rich_presence: Some("Playing Halo 3 - Team Slayer on Guardian".into()),
-            requests: Vec::new(),
+            ..Default::default()
         }));
         let (base_url, server_handle) = spawn_fake_presence_server(fake_state.clone()).await;
         let base_cfg = PresenceConfig {
@@ -816,6 +973,278 @@ mod e2e_tests {
         // Everything persisted in the single SQLite DB (no per-user directories).
         assert!(!dir.join("users").exists());
         assert!(dir.join("curb.db").exists());
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_fake_steam_lobby_aware_astro_party_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("curb_e2e_astro_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+        let alice = OsUserKey::linux_uid(1000);
+        let eng = hub.engine_for_user(&alice).unwrap();
+
+        let tok = match eng.handle_request(IpcRequest::Unlock {
+            password: "alice-astro-password".into(),
+        }) {
+            IpcResponse::Unlocked { token, .. } => token,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let rule_id = Uuid::new_v4();
+        let _ = eng.handle_request(IpcRequest::UpsertRule {
+            token: tok.clone(),
+            rule: make_astro_party_rule(rule_id, 2, 30), // 2m budget, 30m max overtime
+        });
+
+        // Disconnected -> ProcessOnly
+        let status_disconnected = snapshot_status(&eng, rule_id);
+        assert!(!status_disconnected.first_class);
+        assert_eq!(status_disconnected.awareness, AwarenessLevel::ProcessOnly);
+
+        let fake_steam_id64 = STEAM_ID64_BASE + 654321;
+        let fake_state = Arc::new(Mutex::new(FakePresenceState {
+            steam_summary_app_id: Some(ASTRO_PARTY_APP_ID),
+            steam_summary_game_name: Some("Astro Party EX".into()),
+            steam_summary_lobby_id: Some("109775240961234567".into()),
+            ..Default::default()
+        }));
+        let (base_url, server_handle) = spawn_fake_presence_server(fake_state.clone()).await;
+        let base_cfg = PresenceConfig {
+            steam_community_base_url: Some(base_url.clone()),
+            steam_api_base_url: Some(base_url),
+            steam_api_key: Some("env-fallback-key".into()),
+            ..Default::default()
+        };
+
+        // Connect Steam with config-level steam_api_key (must override env fallback).
+        let _ = eng.handle_request(IpcRequest::SetPresenceAccounts {
+            token: tok,
+            accounts: PresenceAccountsConfig {
+                steam_id64: Some(fake_steam_id64),
+                steam_display_name: Some("AstroPilot".into()),
+                steam_api_key: Some("config-steam-key".into()),
+                ..Default::default()
+            },
+        });
+        let status_connected = snapshot_status(&eng, rule_id);
+        assert!(status_connected.first_class);
+        assert_eq!(status_connected.awareness, AwarenessLevel::LobbyAware);
+        assert!(status_connected
+            .detector_name
+            .as_deref()
+            .is_some_and(|n| n.contains("Astro Party EX")));
+
+        let mut st = TenantPlaytimeState {
+            poller: PresencePoller::with_cache_ttl(Duration::from_secs(0)),
+            ..Default::default()
+        };
+        let now_local = Local::now();
+
+        // Exhaust 2m budget while in Steam lobby -> LobbyAware protects lobby (FinishingMatch).
+        let reconciled = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            125,
+            now_local,
+            Some(&base_cfg),
+            |_, _, _| vec![9001],
+        )
+        .await;
+        assert!(!reconciled);
+        let st_lobby = snapshot_status(&eng, rule_id);
+        assert_eq!(st_lobby.awareness, AwarenessLevel::LobbyAware);
+        assert_eq!(st_lobby.chip_state, PlaytimeChipState::FinishingMatch);
+        assert!(!eng.state.lock_or_recover().is_rule_playtime_expired(rule_id));
+
+        // Verify config steam_api_key overrode base_cfg env fallback.
+        {
+            let guard = fake_state.lock().unwrap();
+            assert!(guard
+                .requests
+                .iter()
+                .any(|(line, _)| line.contains("key=config-steam-key")));
+        }
+
+        // Player leaves lobby and returns to Astro Party EX menu -> cuts immediately to Overtime!
+        fake_state.lock().unwrap().steam_summary_lobby_id = None;
+        let reconciled = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            5,
+            now_local,
+            Some(&base_cfg),
+            |_, _, _| vec![9001],
+        )
+        .await;
+        assert!(reconciled);
+        let st_menu = snapshot_status(&eng, rule_id);
+        assert_eq!(st_menu.chip_state, PlaytimeChipState::Overtime);
+        assert!(eng.state.lock_or_recover().is_rule_playtime_expired(rule_id));
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_lobby_aware_respects_max_overtime_cap_and_env_steam_key_fallback() {
+        let dir = std::env::temp_dir().join(format!("curb_e2e_astro_cap_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+        let alice = OsUserKey::linux_uid(1000);
+        let eng = hub.engine_for_user(&alice).unwrap();
+
+        let tok = match eng.handle_request(IpcRequest::Unlock {
+            password: "alice-astro-cap-password".into(),
+        }) {
+            IpcResponse::Unlocked { token, .. } => token,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let rule_id = Uuid::new_v4();
+        let _ = eng.handle_request(IpcRequest::UpsertRule {
+            token: tok.clone(),
+            rule: make_astro_party_rule(rule_id, 1, 1), // 60s budget, 60s max overtime cap
+        });
+
+        let fake_steam_id64 = STEAM_ID64_BASE + 777777;
+        let fake_state = Arc::new(Mutex::new(FakePresenceState {
+            steam_summary_app_id: Some(ASTRO_PARTY_APP_ID),
+            steam_summary_game_name: Some("Astro Party EX".into()),
+            steam_summary_lobby_id: Some("109775240968888888".into()),
+            ..Default::default()
+        }));
+        let (base_url, server_handle) = spawn_fake_presence_server(fake_state.clone()).await;
+        let base_cfg = PresenceConfig {
+            steam_community_base_url: Some(base_url.clone()),
+            steam_api_base_url: Some(base_url),
+            steam_api_key: Some("env-fallback-key".into()),
+            ..Default::default()
+        };
+
+        // Connect Steam WITHOUT config steam_api_key -> must preserve env fallback key.
+        let _ = eng.handle_request(IpcRequest::SetPresenceAccounts {
+            token: tok,
+            accounts: PresenceAccountsConfig {
+                steam_id64: Some(fake_steam_id64),
+                steam_display_name: Some("AstroPilot".into()),
+                steam_api_key: None,
+                ..Default::default()
+            },
+        });
+
+        let mut st = TenantPlaytimeState {
+            poller: PresencePoller::with_cache_ttl(Duration::from_secs(0)),
+            ..Default::default()
+        };
+        let now_local = Local::now();
+
+        // 1. Cross 60s budget by 30s while in lobby -> FinishingMatch.
+        let reconciled = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            90,
+            now_local,
+            Some(&base_cfg),
+            |_, _, _| vec![9002],
+        )
+        .await;
+        assert!(!reconciled);
+        assert_eq!(
+            snapshot_status(&eng, rule_id).chip_state,
+            PlaytimeChipState::FinishingMatch
+        );
+        assert!(fake_state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|(line, _)| line.contains("key=env-fallback-key")));
+
+        // 2. Stay in lobby another 35s (total 65s overtime >= 60s max_overtime_minutes cap) -> Overtime!
+        let reconciled = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            35,
+            now_local,
+            Some(&base_cfg),
+            |_, _, _| vec![9002],
+        )
+        .await;
+        assert!(reconciled);
+        assert_eq!(
+            snapshot_status(&eng, rule_id).chip_state,
+            PlaytimeChipState::Overtime
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_lobby_aware_unknown_presence_falls_back_to_extra_time() {
+        let dir = std::env::temp_dir().join(format!("curb_e2e_astro_unk_{}", Uuid::new_v4()));
+        let hub = MultiUserHub::open(dir.clone(), ServiceAdaptors::default()).unwrap();
+        let alice = OsUserKey::linux_uid(1000);
+        let eng = hub.engine_for_user(&alice).unwrap();
+
+        let tok = match eng.handle_request(IpcRequest::Unlock {
+            password: "alice-astro-unk-password".into(),
+        }) {
+            IpcResponse::Unlocked { token, .. } => token,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let rule_id = Uuid::new_v4();
+        let _ = eng.handle_request(IpcRequest::UpsertRule {
+            token: tok.clone(),
+            rule: make_astro_party_rule(rule_id, 1, 30),
+        });
+
+        let fake_steam_id64 = STEAM_ID64_BASE + 888888;
+        // Steam returns no active game -> AstroPartyDetector returns GameState::Unknown.
+        let fake_state = Arc::new(Mutex::new(FakePresenceState::default()));
+        let (base_url, server_handle) = spawn_fake_presence_server(fake_state).await;
+        let base_cfg = PresenceConfig {
+            steam_community_base_url: Some(base_url.clone()),
+            steam_api_base_url: Some(base_url),
+            ..Default::default()
+        };
+
+        let _ = eng.handle_request(IpcRequest::SetPresenceAccounts {
+            token: tok,
+            accounts: PresenceAccountsConfig {
+                steam_id64: Some(fake_steam_id64),
+                steam_display_name: Some("AstroPilot".into()),
+                steam_api_key: Some("fake-key".into()),
+                ..Default::default()
+            },
+        });
+
+        let mut st = TenantPlaytimeState {
+            poller: PresencePoller::with_cache_ttl(Duration::from_secs(0)),
+            ..Default::default()
+        };
+        let now_local = Local::now();
+
+        let reconciled = tick_tenant_playtime(
+            Some(&alice),
+            &eng,
+            &mut st,
+            70,
+            now_local,
+            Some(&base_cfg),
+            |_, _, _| vec![9003],
+        )
+        .await;
+        assert!(!reconciled);
+        let status = snapshot_status(&eng, rule_id);
+        assert_eq!(status.awareness, AwarenessLevel::LobbyAware);
+        assert_eq!(status.chip_state, PlaytimeChipState::ExtraTime);
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

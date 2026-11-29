@@ -52,6 +52,8 @@ pub struct StatePresenceSummary {
     pub sample_count: usize,
     pub steam_rich_presence: BTreeSet<String>,
     pub steam_game_servers: BTreeSet<String>,
+    #[serde(default)]
+    pub steam_lobby_ids: BTreeSet<String>,
     pub discord_status: BTreeSet<String>,
     pub xbox_rich_presence: BTreeSet<String>,
 }
@@ -143,7 +145,8 @@ impl ProfileSession {
         }
 
         let steam_distinct = has_distinct_signal(&playing.steam_rich_presence, &lobby.steam_rich_presence)
-            || has_distinct_signal(&playing.steam_game_servers, &lobby.steam_game_servers);
+            || has_distinct_signal(&playing.steam_game_servers, &lobby.steam_game_servers)
+            || has_distinct_signal(&playing.steam_lobby_ids, &lobby.steam_lobby_ids);
         let discord_distinct = has_distinct_signal(&playing.discord_status, &lobby.discord_status);
         let xbox_live_distinct = has_distinct_signal(&playing.xbox_rich_presence, &lobby.xbox_rich_presence);
 
@@ -202,6 +205,9 @@ fn record_presence_into(summary: &mut StatePresenceSummary, snap: &PresenceSnaps
         }
         if let Some(ip) = &st.game_server_ip {
             summary.steam_game_servers.insert(ip.clone());
+        }
+        if let Some(lobby) = &st.lobby_steam_id {
+            summary.steam_lobby_ids.insert(lobby.clone());
         }
     }
     if let Some(dc) = &snap.discord {
@@ -334,5 +340,36 @@ mod tests {
         assert!(!rep.steam_distinct);
         assert!(rep.verdict.contains("Discord Rich Presence"));
         assert!(rep.verdict.contains("Xbox Live"));
+    }
+
+    #[test]
+    fn profile_analysis_tracks_steam_lobby_ids_and_game_server_ips() {
+        let mut session = ProfileSession::new(4_178_190, "Astro Party EX".into(), 0.0, 0.0);
+        session.record_transition(0.0, ProfileState::Idle, None);
+        let mut menu_snap = PresenceSnapshot::empty(4_178_190);
+        menu_snap.steam = Some(SteamPresence {
+            app_id: Some(4_178_190),
+            game_name: Some("Astro Party EX".into()),
+            ..Default::default()
+        });
+        session.add_sample(2.0, menu_snap);
+
+        session.record_transition(10.0, ProfileState::Playing, None);
+        let mut lobby_snap = PresenceSnapshot::empty(4_178_190);
+        lobby_snap.steam = Some(SteamPresence {
+            app_id: Some(4_178_190),
+            game_name: Some("Astro Party EX".into()),
+            lobby_steam_id: Some("109775240961234567".into()),
+            game_server_ip: Some("203.0.113.42:27015".into()),
+            ..Default::default()
+        });
+        session.add_sample(15.0, lobby_snap);
+
+        let rep = session.analyze();
+        assert!(rep.can_be_match_aware);
+        assert!(rep.steam_distinct);
+        assert!(rep.lobby.steam_lobby_ids.is_empty());
+        assert!(rep.playing.steam_lobby_ids.contains("109775240961234567"));
+        assert!(rep.playing.steam_game_servers.contains("203.0.113.42:27015"));
     }
 }

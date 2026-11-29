@@ -984,9 +984,24 @@ impl AppController {
                 let status = status_by_id.get(&r.id).copied();
                 let fc_info = app_id.and_then(|id| registry.info(id));
                 let presence_connected = snap.config.presence_accounts.has_any_connected();
+                let awareness = status.map(|s| s.awareness).unwrap_or_else(|| {
+                    if presence_connected {
+                        fc_info
+                            .as_ref()
+                            .map(|i| i.awareness)
+                            .unwrap_or(curb_core::playtime::AwarenessLevel::ProcessOnly)
+                    } else {
+                        curb_core::playtime::AwarenessLevel::ProcessOnly
+                    }
+                });
                 let first_class = status
-                    .map(|s| s.first_class)
-                    .unwrap_or(fc_info.is_some() && presence_connected);
+                    .map(|s| s.first_class || s.awareness.is_presence_aware())
+                    .unwrap_or(awareness.is_presence_aware());
+                let awareness_level = match awareness {
+                    curb_core::playtime::AwarenessLevel::ProcessOnly => 0,
+                    curb_core::playtime::AwarenessLevel::MatchAware => 1,
+                    curb_core::playtime::AwarenessLevel::LobbyAware => 2,
+                };
                 let detector_name = status
                     .and_then(|s| s.detector_name.clone())
                     .or_else(|| {
@@ -1033,7 +1048,11 @@ impl AppController {
                                 format!("{} left today", format_playtime_secs(st.remaining_today_secs))
                             }
                             curb_core::playtime::PlaytimeChipState::FinishingMatch => {
-                                "0m left · finishing match".to_string()
+                                if awareness == curb_core::playtime::AwarenessLevel::LobbyAware {
+                                    "0m left · waiting for menu".to_string()
+                                } else {
+                                    "0m left · finishing match".to_string()
+                                }
                             }
                             curb_core::playtime::PlaytimeChipState::ExtraTime => {
                                 if full_days_off >= 2 {
@@ -1170,6 +1189,7 @@ impl AppController {
                     busy,
                     deleting,
                     first_class,
+                    awareness_level,
                     detector_name: detector_name.into(),
                     playtime_enabled,
                     playtime_active,

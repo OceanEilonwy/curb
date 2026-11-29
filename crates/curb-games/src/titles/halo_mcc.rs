@@ -1,14 +1,11 @@
 use crate::{
-    FirstClassGameInfo, MatchDetection, MatchState, MatchStateDetector, PresenceSnapshot,
-    PresenceSource,
+    AwarenessLevel, GameDetectorInfo, GameState, MatchDetection, MatchStateDetector,
+    PresenceSnapshot, PresenceSource,
 };
 
 pub const APP_ID_HALO_MCC: u32 = 976_730;
 
-const LOBBY_OR_MENU_KEYWORDS: &[&str] = &[
-    "main menu",
-    "in menus",
-    "in menu",
+const LOBBY_KEYWORDS: &[&str] = &[
     "in lobby",
     "custom game lobby",
     "pre-game",
@@ -19,6 +16,12 @@ const LOBBY_OR_MENU_KEYWORDS: &[&str] = &[
     "searching for match",
     "finding players",
     "loading",
+];
+
+const MENU_KEYWORDS: &[&str] = &[
+    "main menu",
+    "in menus",
+    "in menu",
     "theater",
     "customization",
     "options",
@@ -55,7 +58,7 @@ const IN_MATCH_KEYWORDS: &[&str] = &[
 /// Match-state detector for **Halo: The Master Chief Collection** (Steam AppID `976730`).
 ///
 /// Uses Xbox Live Presence, Discord Rich Presence, and Steam API / Rich Presence.
-/// Returns `MatchState::Unknown` whenever no confident presence signal is available.
+/// Returns [`GameState::Unknown`] whenever no confident presence signal is available.
 #[derive(Debug, Default)]
 pub struct HaloMccDetector;
 
@@ -64,27 +67,31 @@ impl HaloMccDetector {
         Self
     }
 
-    fn classify_text(text: &str) -> Option<MatchState> {
+    fn classify_text(text: &str) -> Option<GameState> {
         let lower = text.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return None;
         }
-        if LOBBY_OR_MENU_KEYWORDS.iter().any(|k| lower.contains(k)) {
-            return Some(MatchState::LobbyOrMenu);
+        if LOBBY_KEYWORDS.iter().any(|k| lower.contains(k)) {
+            return Some(GameState::Lobby);
+        }
+        if MENU_KEYWORDS.iter().any(|k| lower.contains(k)) {
+            return Some(GameState::Menu);
         }
         if IN_MATCH_KEYWORDS.iter().any(|k| lower.contains(k)) {
-            return Some(MatchState::InMatch);
+            return Some(GameState::Match);
         }
         None
     }
 }
 
 impl MatchStateDetector for HaloMccDetector {
-    fn info(&self) -> FirstClassGameInfo {
-        FirstClassGameInfo {
+    fn info(&self) -> GameDetectorInfo {
+        GameDetectorInfo {
             app_id: APP_ID_HALO_MCC,
             title: "Halo: The Master Chief Collection",
             plugin_name: "Halo MCC (Steam / Discord / Xbox Live)",
+            awareness: AwarenessLevel::MatchAware,
             signal_summary: "Xbox Live Presence, Discord Rich Presence, and Steam Rich Presence",
             default_max_overtime_minutes: 30,
             exe_hints: &["MCC-Win64-Shipping.exe", "mcclauncher.exe"],
@@ -139,7 +146,7 @@ impl MatchStateDetector for HaloMccDetector {
             if let Some(ip) = &steam.game_server_ip {
                 if !ip.is_empty() {
                     return MatchDetection {
-                        state: MatchState::InMatch,
+                        state: GameState::Match,
                         source: PresenceSource::SteamGameServer,
                         reason: format!("Steam server: {ip}"),
                         end_debounce_secs: 10,
@@ -149,7 +156,7 @@ impl MatchStateDetector for HaloMccDetector {
         }
 
         MatchDetection {
-            state: MatchState::Unknown,
+            state: GameState::Unknown,
             source: PresenceSource::None,
             reason: "No confident Steam / Discord / Xbox Live match status".into(),
             end_debounce_secs: 10,
@@ -165,7 +172,14 @@ mod tests {
     use crate::{DiscordPresence, SteamPresence, XboxLivePresence};
 
     #[test]
-    fn detects_in_match_and_lobby_from_xbox_live() {
+    fn info_reports_match_aware_tier() {
+        let det = HaloMccDetector::new();
+        assert_eq!(det.info().awareness, AwarenessLevel::MatchAware);
+        assert_eq!(det.info().app_id, APP_ID_HALO_MCC);
+    }
+
+    #[test]
+    fn detects_match_lobby_and_menu_from_xbox_live() {
         let mut det = HaloMccDetector::new();
 
         let mut snap = PresenceSnapshot::empty(APP_ID_HALO_MCC);
@@ -175,12 +189,16 @@ mod tests {
             ..Default::default()
         });
         let res = det.detect(&snap);
-        assert_eq!(res.state, MatchState::InMatch);
+        assert_eq!(res.state, GameState::Match);
         assert_eq!(res.source, PresenceSource::XboxLivePresence);
+
+        snap.xbox_live.as_mut().unwrap().rich_presence = Some("Custom Game Lobby".into());
+        let res = det.detect(&snap);
+        assert_eq!(res.state, GameState::Lobby);
 
         snap.xbox_live.as_mut().unwrap().rich_presence = Some("Main Menu".into());
         let res = det.detect(&snap);
-        assert_eq!(res.state, MatchState::LobbyOrMenu);
+        assert_eq!(res.state, GameState::Menu);
     }
 
     #[test]
@@ -188,28 +206,42 @@ mod tests {
         let mut det = HaloMccDetector::new();
 
         let mut snap = PresenceSnapshot::empty(APP_ID_HALO_MCC);
-        assert_eq!(det.detect(&snap).state, MatchState::Unknown);
+        assert_eq!(det.detect(&snap).state, GameState::Unknown);
 
         snap.discord = Some(DiscordPresence {
             details: Some("Halo Reach: Firefight".into()),
             state: Some("In Match".into()),
             ..Default::default()
         });
-        assert_eq!(det.detect(&snap).state, MatchState::InMatch);
+        assert_eq!(det.detect(&snap).state, GameState::Match);
 
         snap.discord = None;
         snap.steam = Some(SteamPresence {
             rich_presence: Some("Matchmaking - Searching for Players".into()),
             ..Default::default()
         });
-        assert_eq!(det.detect(&snap).state, MatchState::LobbyOrMenu);
+        assert_eq!(det.detect(&snap).state, GameState::Lobby);
+
+        snap.steam = Some(SteamPresence {
+            rich_presence: Some("In Menus".into()),
+            ..Default::default()
+        });
+        assert_eq!(det.detect(&snap).state, GameState::Menu);
+
+        snap.steam = Some(SteamPresence {
+            game_server_ip: Some("203.0.113.10:27015".into()),
+            ..Default::default()
+        });
+        let res = det.detect(&snap);
+        assert_eq!(res.state, GameState::Match);
+        assert_eq!(res.source, PresenceSource::SteamGameServer);
     }
 
     #[test]
     fn prefers_xbox_live_over_steam_and_returns_unknown_for_ambiguous_strings() {
         let mut det = HaloMccDetector::new();
 
-        // When both Xbox Live (InMatch) and Steam (Lobby) are present, Xbox Live wins.
+        // When both Xbox Live (Match) and Steam (Menu) are present, Xbox Live wins.
         let mut snap = PresenceSnapshot::empty(APP_ID_HALO_MCC);
         snap.xbox_live = Some(XboxLivePresence {
             rich_presence: Some("Halo 3: Team Slayer on Guardian".into()),
@@ -220,7 +252,7 @@ mod tests {
             ..Default::default()
         });
         let res = det.detect(&snap);
-        assert_eq!(res.state, MatchState::InMatch);
+        assert_eq!(res.state, GameState::Match);
         assert_eq!(res.source, PresenceSource::XboxLivePresence);
 
         // Unrecognized / generic string should safely return Unknown.
@@ -229,6 +261,6 @@ mod tests {
             ..Default::default()
         });
         snap.steam = None;
-        assert_eq!(det.detect(&snap).state, MatchState::Unknown);
+        assert_eq!(det.detect(&snap).state, GameState::Unknown);
     }
 }

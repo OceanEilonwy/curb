@@ -552,7 +552,7 @@ export component AllowedView inherits CurbScrollView {
                                         overflow: elide;
                                     }
 
-                                    if rule.first-class: Rectangle {
+                                    if rule.awareness-level > 0: Rectangle {
                                         height: 17px;
                                         border-radius: 8.5px;
                                         background: Theme.accent-soft;
@@ -561,7 +561,7 @@ export component AllowedView inherits CurbScrollView {
                                             padding-right: 6px;
                                             cross-axis-alignment: center;
                                             Text {
-                                                text: "✦ Match-aware";
+                                                text: rule.awareness-level == 1 ? "✦ Match-aware" : "✦ Lobby-aware";
                                                 color: Theme.accent-text;
                                                 font-size: 10px;
                                                 font-weight: 600;
@@ -592,7 +592,7 @@ export component AllowedView inherits CurbScrollView {
                                                 text: !rule.playtime-active || rule.playtime-chip-state == 0
                                                     ? "Playing"
                                                     : rule.playtime-chip-state == 1
-                                                        ? "Finishing Match"
+                                                        ? (rule.awareness-level == 2 ? "In Lobby" : "Finishing Match")
                                                         : rule.playtime-chip-state == 3
                                                             ? "Overtime"
                                                             : "Out of Time";
@@ -1087,27 +1087,33 @@ export component AllowedView inherits CurbScrollView {
                                             horizontal-stretch: 1;
                                             spacing: 2px;
                                             Text {
-                                                text: rule.first-class ? "Wait for match to end" : "Match-aware cutoff unavailable";
-                                                color: rule.first-class ? Theme.text : Theme.text-muted;
+                                                text: rule.awareness-level == 1
+                                                    ? "Wait for match to end"
+                                                    : rule.awareness-level == 2
+                                                        ? "Wait until back in menu"
+                                                        : "Smart cutoff unavailable";
+                                                color: rule.awareness-level > 0 ? Theme.text : Theme.text-muted;
                                                 font-size: 12px;
                                                 font-weight: 600;
                                             }
                                             Text {
-                                                text: rule.first-class
+                                                text: rule.awareness-level == 1
                                                     ? "✦ " + rule.detector-name + " · delays cutoff until lobby"
-                                                    : "No first-class plugin for this title — cuts immediately at 0m";
+                                                    : rule.awareness-level == 2
+                                                        ? "✦ " + rule.detector-name + " · delays cutoff until back in menu"
+                                                        : "No presence detector for this title — uses overtime debt at 0m";
                                                 color: Theme.text-muted;
                                                 font-size: 11px;
                                                 wrap: word-wrap;
                                             }
                                         }
 
-                                        if rule.first-class && root.unlocked: CurbSwitch {
+                                        if rule.awareness-level > 0 && root.unlocked: CurbSwitch {
                                             checked: rule.playtime-wait-match;
                                             enabled: !rule.busy;
                                             toggled => { root.toggle-rule-playtime-wait-match(rule.id); }
                                         }
-                                        if rule.first-class && !root.unlocked: ReadOnlyStatusPill {
+                                        if rule.awareness-level > 0 && !root.unlocked: ReadOnlyStatusPill {
                                             active: rule.playtime-wait-match;
                                             clicked => { root.require-unlock(); }
                                         }

@@ -516,7 +516,7 @@ impl PresetsConfig {
     }
 }
 
-/// Connected gaming accounts used by Curb for confident match-aware presence
+/// Connected gaming accounts used by Curb for confident match-aware and lobby-aware presence
 /// (Steam API / Rich Presence and Xbox Live Presence).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PresenceAccountsConfig {
@@ -525,6 +525,9 @@ pub struct PresenceAccountsConfig {
     pub steam_id64: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_display_name: Option<String>,
+    /// Optional Steam Web API key (`ISteamUser/GetPlayerSummaries`) for lobby/server presence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_api_key: Option<String>,
     /// Connected Xbox Live account (from 1-click Microsoft OAuth2 PKCE sign-in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xbox_xuid: Option<String>,
@@ -840,10 +843,11 @@ mod tests {
         let empty_json = serde_json::to_string(&PresenceAccountsConfig::default()).unwrap();
         assert_eq!(empty_json, "{}");
 
-        // Populated PresenceAccountsConfig round-trips losslessly.
+        // Populated PresenceAccountsConfig round-trips losslessly (including steam_api_key).
         let populated = PresenceAccountsConfig {
             steam_id64: Some(76561198012345678),
             steam_display_name: Some("Spartan117".into()),
+            steam_api_key: Some("ABCDEF0123456789ABCDEF0123456789".into()),
             xbox_xuid: Some("2533274790000001".into()),
             xbox_gamertag: Some("MasterChief".into()),
             xbox_refresh_token: Some("refresh-tok".into()),
@@ -851,7 +855,14 @@ mod tests {
             xbox_xsts_expires_at: Some("2026-12-01T00:00:00Z".into()),
         };
         let encoded = serde_json::to_string(&populated).unwrap();
+        assert!(encoded.contains("steam_api_key"));
         let decoded: PresenceAccountsConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, populated);
+
+        // Legacy PresenceAccountsConfig JSON without `steam_api_key` defaults it to None.
+        let legacy_presence = r#"{"steam_id64":76561198012345678,"steam_display_name":"Spartan117"}"#;
+        let decoded_legacy: PresenceAccountsConfig = serde_json::from_str(legacy_presence).unwrap();
+        assert_eq!(decoded_legacy.steam_id64, Some(76561198012345678));
+        assert_eq!(decoded_legacy.steam_api_key, None);
     }
 }
