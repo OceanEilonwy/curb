@@ -1127,10 +1127,11 @@ fn run_writer_loop(
         for msg in batch {
             match msg {
                 WriterMsg::SaveConfig(cfg, ack) => {
-                    let _g = InFlightGuard::enter(&own_revs.in_flight);
+                    let g = InFlightGuard::enter(&own_revs.in_flight);
                     let res = db.save_config(&cfg).map(|rev| {
                         own_revs.config.store(rev, Ordering::Release);
                     });
+                    drop(g);
                     if let Some(tx) = ack {
                         let _ = tx.send(res);
                     } else if let Err(e) = res {
@@ -1138,10 +1139,11 @@ fn run_writer_loop(
                     }
                 }
                 WriterMsg::SaveAuth(auth, ack) => {
-                    let _g = InFlightGuard::enter(&own_revs.in_flight);
+                    let g = InFlightGuard::enter(&own_revs.in_flight);
                     let res = db.save_auth(&auth).map(|rev| {
                         own_revs.auth.store(rev, Ordering::Release);
                     });
+                    drop(g);
                     if let Some(tx) = ack {
                         let _ = tx.send(res);
                     } else if let Err(e) = res {
@@ -1150,10 +1152,11 @@ fn run_writer_loop(
                 }
                 WriterMsg::SaveUsage(ledger, Some(tx)) => {
                     latest_async_usage = None;
-                    let _g = InFlightGuard::enter(&own_revs.in_flight);
+                    let g = InFlightGuard::enter(&own_revs.in_flight);
                     let res = db.save_usage(&ledger).map(|rev| {
                         own_revs.usage.store(rev, Ordering::Release);
                     });
+                    drop(g);
                     let _ = tx.send(res);
                 }
                 WriterMsg::SaveUsage(ledger, None) => {
