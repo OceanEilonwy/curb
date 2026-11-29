@@ -27,7 +27,7 @@ export struct RuleItem {
     detector-name: string,
     playtime-enabled: bool,
     playtime-active: bool,
-    // 0 = Playing, 1 = Finishing Match, 2 = Overtime
+    // 0 = Playing, 1 = Finishing Match, 2 = Out of Time (cut), 3 = Overtime (ExtraTime, still online)
     playtime-chip-state: int,
     playtime-sub-meta: string,
     playtime-remaining-pct: float,

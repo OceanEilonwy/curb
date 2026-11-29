@@ -603,6 +603,7 @@ fn evaluate_linux_packet(
                                 network: m.network,
                                 allow_subprocesses: m.subprocesses,
                                 is_hash_exact: m.is_hash_exact,
+                                updated_hash_fallback: m.updated_hash_fallback,
                                 dynamic_filter_ids: Vec::new(),
                             },
                         );
@@ -611,7 +612,10 @@ fn evaluate_linux_packet(
                 } else {
                     if m.updated_hash_fallback {
                         if let Some(rule_id) = m.rule_id {
-                            guard.flag_reapproval_needed(rule_id, identity.sha256.clone());
+                            let sha = m
+                                .observed_sha256
+                                .unwrap_or_else(|| identity.sha256.clone());
+                            guard.flag_reapproval_needed(rule_id, sha);
                         }
                     }
                     None
@@ -731,9 +735,11 @@ struct ProtonRuleCandidate {
     rule_id: uuid::Uuid,
     name: String,
     install_dir: String,
+    exe_path: Option<String>,
     matcher: curb_core::config::ExecutableMatcher,
     network: curb_core::config::NetworkPolicy,
     subprocesses: curb_core::config::SubprocessPolicy,
+    observed_domains: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -744,13 +750,28 @@ fn collect_proton_candidates(guard: &crate::engine::EngineState) -> Vec<ProtonRu
             continue;
         }
         if let curb_core::config::ExecutableMatcher::SteamGame { install_dir, .. } = &rule.matcher {
+            let observed_domains = guard
+                .observed_domains
+                .get(&rule.id)
+                .map(|set| {
+                    set.iter()
+                        .filter(|d| match &rule.network.dns_whitelist {
+                            Some(explicit) => curb_core::dns::domain_matches_any(d, explicit),
+                            None => true,
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
             out.push(ProtonRuleCandidate {
                 rule_id: rule.id,
                 name: rule.name.clone(),
                 install_dir: install_dir.clone(),
+                exe_path: rule.exe_path.clone(),
                 matcher: rule.matcher.clone(),
                 network: rule.network.clone(),
                 subprocesses: rule.subprocesses,
+                observed_domains,
             });
         }
     }
@@ -776,9 +797,7 @@ fn evaluate_proton_candidates(
     for cand in candidates {
         if let Some(exe_path) = match_proton_cmdline_to_install_dir(&cmdline, &cand.install_dir) {
             if let Ok(game_identity) = verifier.inspect_binary(&PathBuf::from(&exe_path)) {
-                if cand.matcher.matches(&game_identity)
-                    || cand.subprocesses != curb_core::config::SubprocessPolicy::Disabled
-                {
+                if cand.matcher.matches(&game_identity) {
                     return Some(crate::engine::ProcessMatch {
                         rule_id: Some(cand.rule_id),
                         rule_label: format!("{} (Proton)", cand.name),
@@ -786,6 +805,36 @@ fn evaluate_proton_candidates(
                         subprocesses: cand.subprocesses,
                         is_hash_exact: cand.matcher.is_hash(),
                         updated_hash_fallback: false,
+                        observed_sha256: None,
+                    });
+                }
+                if cand
+                    .matcher
+                    .matches_updated_path(cand.exe_path.as_deref(), &game_identity)
+                {
+                    let mut fallback_net = cand.network.clone();
+                    fallback_net.dns_whitelist = Some(cand.observed_domains.clone());
+                    return Some(crate::engine::ProcessMatch {
+                        rule_id: Some(cand.rule_id),
+                        rule_label: format!("{} (Proton)", cand.name),
+                        network: fallback_net,
+                        subprocesses: curb_core::config::SubprocessPolicy::Disabled,
+                        is_hash_exact: false,
+                        updated_hash_fallback: true,
+                        observed_sha256: Some(game_identity.sha256),
+                    });
+                }
+                if !cand.matcher.is_hash()
+                    && cand.subprocesses != curb_core::config::SubprocessPolicy::Disabled
+                {
+                    return Some(crate::engine::ProcessMatch {
+                        rule_id: Some(cand.rule_id),
+                        rule_label: format!("{} (Proton)", cand.name),
+                        network: cand.network.clone(),
+                        subprocesses: cand.subprocesses,
+                        is_hash_exact: false,
+                        updated_hash_fallback: false,
+                        observed_sha256: None,
                     });
                 }
             }

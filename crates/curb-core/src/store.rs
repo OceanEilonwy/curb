@@ -47,8 +47,15 @@ pub fn pending_invites_path(data_dir: &Path) -> PathBuf {
     data_dir.join("pending_invites.json")
 }
 
+fn open_for_read(data_dir: &Path) -> Result<CurbDb> {
+    if let Some(ro) = CurbDb::open_readonly(data_dir)? {
+        return Ok(ro);
+    }
+    CurbDb::open(data_dir)
+}
+
 pub fn load_config(data_dir: &Path) -> Result<Config> {
-    CurbDb::open(data_dir)?.load_config()
+    open_for_read(data_dir)?.load_config()
 }
 
 pub fn save_config(data_dir: &Path, config: &Config) -> Result<()> {
@@ -57,7 +64,7 @@ pub fn save_config(data_dir: &Path, config: &Config) -> Result<()> {
 }
 
 pub fn load_usage(data_dir: &Path) -> Result<UsageLedger> {
-    CurbDb::open(data_dir)?.load_usage()
+    open_for_read(data_dir)?.load_usage()
 }
 
 pub fn save_usage(data_dir: &Path, ledger: &UsageLedger) -> Result<()> {
@@ -66,7 +73,7 @@ pub fn save_usage(data_dir: &Path, ledger: &UsageLedger) -> Result<()> {
 }
 
 pub fn load_auth(data_dir: &Path) -> Result<Option<AuthRecord>> {
-    CurbDb::open(data_dir)?.load_auth()
+    open_for_read(data_dir)?.load_auth()
 }
 
 pub fn save_auth(data_dir: &Path, record: &AuthRecord) -> Result<()> {

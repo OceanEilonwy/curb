@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Datelike, Local};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,6 +10,71 @@ fn default_true() -> bool {
 
 fn default_max_overtime_minutes() -> u32 {
     30
+}
+
+/// Maximum accumulated overtime debt expressed as a multiple of one day's budget.
+pub const MAX_OVERTIME_DEBT_DAYS: u64 = 7;
+
+/// Controls how steeply overtime on non-match-aware games reduces future playtime.
+///
+/// Currently only [`Self::Standard`] is used by default (no UI selector is exposed yet),
+/// while `Lenient` and `Strict` are wired in code for future admin configuration.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OvertimePenaltyStrength {
+    Lenient,
+    #[default]
+    Standard,
+    Strict,
+}
+
+impl OvertimePenaltyStrength {
+    /// Progressive marginal tiers as `(tier_duration_secs, multiplier_percent)`.
+    /// `u64::MAX` marks the final open-ended tier. `100` = 1.0x, `150` = 1.5x, etc.
+    const fn tiers(self) -> &'static [(u64, u64)] {
+        match self {
+            Self::Lenient => &[
+                (20 * 60, 100), // 0 - 20m:   1.00x
+                (25 * 60, 125), // 20 - 45m:  1.25x
+                (45 * 60, 175), // 45 - 90m:  1.75x
+                (60 * 60, 225), // 90 - 150m: 2.25x
+                (u64::MAX, 300), // 150m+:    3.00x
+            ],
+            Self::Standard => &[
+                (15 * 60, 100), // 0 - 15m:   1.0x (match grace)
+                (15 * 60, 150), // 15 - 30m:  1.5x
+                (30 * 60, 250), // 30 - 60m:  2.5x
+                (60 * 60, 350), // 60 - 120m: 3.5x
+                (u64::MAX, 450), // 120m+:    4.5x
+            ],
+            Self::Strict => &[
+                (15 * 60, 100), // 0 - 15m:   1.0x
+                (15 * 60, 200), // 15 - 30m:  2.0x
+                (30 * 60, 400), // 30 - 60m:  4.0x
+                (60 * 60, 600), // 60 - 120m: 6.0x
+                (u64::MAX, 800), // 120m+:    8.0x
+            ],
+        }
+    }
+}
+
+/// Computes the penalty-adjusted debt (in seconds) for `overtime_secs` spent past the
+/// daily budget in a non-match-aware game using progressive marginal tiers.
+pub fn overtime_debt_for_secs(overtime_secs: u64, strength: OvertimePenaltyStrength) -> u64 {
+    let mut remaining = overtime_secs;
+    let mut weighted_hundredths: u128 = 0;
+
+    for &(tier_secs, mult_pct) in strength.tiers() {
+        if remaining == 0 {
+            break;
+        }
+        let in_tier = remaining.min(tier_secs);
+        weighted_hundredths += (in_tier as u128) * (mult_pct as u128);
+        remaining -= in_tier;
+    }
+
+    // Round to nearest whole second.
+    ((weighted_hundredths + 50) / 100) as u64
 }
 
 /// Per-rule playtime limit configuration attached to a [`crate::config::Rule`].
@@ -24,9 +89,12 @@ pub struct PlaytimeLimitConfig {
     /// Hard safety ceiling on overtime while waiting for a match to finish.
     #[serde(default = "default_max_overtime_minutes")]
     pub max_overtime_minutes: u32,
-    /// Deduct overtime spent finishing a match from the next day's budget.
+    /// Deduct overtime spent finishing a match or session from future days' budgets.
     #[serde(default = "default_true")]
     pub carry_over_debt: bool,
+    /// Penalty curve strength for non-match-aware overtime (defaults to `Standard`).
+    #[serde(default)]
+    pub penalty_strength: OvertimePenaltyStrength,
 }
 
 impl Default for PlaytimeLimitConfig {
@@ -37,6 +105,7 @@ impl Default for PlaytimeLimitConfig {
             wait_for_match_end: true,
             max_overtime_minutes: default_max_overtime_minutes(),
             carry_over_debt: true,
+            penalty_strength: OvertimePenaltyStrength::Standard,
         }
     }
 }
@@ -332,6 +401,9 @@ pub enum PlaytimeChipState {
     #[default]
     Playing,
     FinishingMatch,
+    /// Non-match-aware game continuing past today's budget (still online, borrowing future playtime).
+    ExtraTime,
+    /// Internet access cut until future days pay down debt or an admin resets the balance.
     Overtime,
 }
 
@@ -374,13 +446,30 @@ pub struct RuleUsageRecord {
     /// Overtime debt carried in from previous interval(s), deducted from today's budget.
     #[serde(default)]
     pub overtime_debt_secs: u64,
-    /// Overtime accumulated during today's `FinishingMatch` grace period (rolls into tomorrow's debt).
+    /// Overtime accumulated during today's `FinishingMatch` grace period (1x, rolls into tomorrow's debt).
     #[serde(default)]
     pub active_overtime_secs: u64,
+    /// Raw overtime seconds spent during today's non-match-aware `ExtraTime`.
+    #[serde(default)]
+    pub active_extra_time_secs: u64,
+    /// Penalty-adjusted debt seconds for today's `ExtraTime` (rolls into tomorrow's debt).
+    #[serde(default)]
+    pub active_extra_debt_secs: u64,
     #[serde(default)]
     pub draining_match: bool,
     #[serde(default)]
+    pub in_extra_time: bool,
+    #[serde(default)]
     pub expired_today: bool,
+}
+
+impl RuleUsageRecord {
+    /// Total carried + pending overtime debt (in seconds) for UI status display.
+    pub fn total_pending_debt_secs(&self) -> u64 {
+        self.overtime_debt_secs
+            .saturating_add(self.active_overtime_secs)
+            .saturating_add(self.active_extra_debt_secs)
+    }
 }
 
 /// Persistent playtime ledger stored in `usage.json` inside Curb's admin-only data dir.
@@ -409,17 +498,68 @@ fn week_key(now: DateTime<Local>) -> String {
     format!("{:04}-W{:02}", iso.year(), iso.week())
 }
 
+/// Nominal daily budget (seconds) used for the progress bar denominator.
+fn nominal_daily_budget_secs(policy: &CustomBudgetPolicy) -> u64 {
+    let mut nominal_daily_secs = u64::MAX;
+    for cap in &policy.caps {
+        let cap_secs = (cap.minutes as u64) * 60;
+        match cap.window {
+            CapWindow::Daily | CapWindow::RollingHours { .. } => {
+                nominal_daily_secs = nominal_daily_secs.min(cap_secs);
+            }
+            CapWindow::Weekly => {
+                if nominal_daily_secs == u64::MAX {
+                    nominal_daily_secs = cap_secs;
+                }
+            }
+        }
+    }
+    if nominal_daily_secs == u64::MAX {
+        2 * 3600
+    } else {
+        nominal_daily_secs
+    }
+}
+
+/// Daily paydown credit (seconds) applied per elapsed non-exempt day to amortize multi-day debt.
+fn daily_paydown_secs(policy: &CustomBudgetPolicy) -> u64 {
+    let mut daily = u64::MAX;
+    let mut weekly = u64::MAX;
+    for cap in &policy.caps {
+        let cap_secs = (cap.minutes as u64) * 60;
+        match cap.window {
+            CapWindow::Daily | CapWindow::RollingHours { .. } => {
+                daily = daily.min(cap_secs);
+            }
+            CapWindow::Weekly => {
+                weekly = weekly.min(cap_secs);
+            }
+        }
+    }
+    if daily != u64::MAX {
+        daily.max(60)
+    } else if weekly != u64::MAX {
+        (weekly / 7).max(60)
+    } else {
+        2 * 3600
+    }
+}
+
 impl UsageLedger {
     /// Rolls daily/weekly counters when the local calendar day or ISO week changes,
-    /// carrying over any `active_overtime_secs` into `overtime_debt_secs` when enabled.
+    /// amortizing existing debt across elapsed non-exempt days and committing any
+    /// newly accrued overtime debt when enabled.
     pub fn roll_windows_if_needed(
         &mut self,
         rule_id: Uuid,
-        carry_over_debt: bool,
+        limit: &PlaytimeLimitConfig,
         now: DateTime<Local>,
     ) -> &mut RuleUsageRecord {
         let today = day_key(now);
         let this_week = week_key(now);
+        let policy = limit.budget.effective_policy();
+        let paydown_secs = daily_paydown_secs(&policy);
+        let max_debt_secs = paydown_secs.saturating_mul(MAX_OVERTIME_DEBT_DAYS);
         let rec = self.rules.entry(rule_id).or_default();
 
         if rec.day_key.is_empty() {
@@ -429,17 +569,71 @@ impl UsageLedger {
         }
 
         if rec.day_key != today {
-            if carry_over_debt && rec.active_overtime_secs > 0 {
-                rec.overtime_debt_secs = rec
-                    .overtime_debt_secs
-                    .saturating_add(rec.active_overtime_secs);
-            } else if !carry_over_debt {
+            let today_date = now.date_naive();
+            let prev_date = NaiveDate::parse_from_str(&rec.day_key, "%Y-%m-%d").ok();
+
+            if limit.carry_over_debt {
+                let pending_new_debt = rec
+                    .active_overtime_secs
+                    .saturating_add(rec.active_extra_debt_secs);
+
+                if let Some(prev) = prev_date {
+                    if today_date > prev {
+                        // 1. Previous day's budget absorbed up to `paydown_secs` of pre-existing debt
+                        //    (unless that day was exempt).
+                        let prev_wd = prev.weekday().num_days_from_sunday() as u8;
+                        if !policy.exempt_weekdays.contains(&prev_wd) {
+                            rec.overtime_debt_secs =
+                                rec.overtime_debt_secs.saturating_sub(paydown_secs);
+                        }
+
+                        // 2. Commit overtime debt newly incurred on `prev`.
+                        rec.overtime_debt_secs = rec
+                            .overtime_debt_secs
+                            .saturating_add(pending_new_debt)
+                            .min(max_debt_secs);
+
+                        // 3. Pay down debt for any strictly intermediate non-exempt days
+                        //    that elapsed (e.g. while the PC was turned off).
+                        let elapsed = (today_date - prev).num_days();
+                        let intermediate_days = (elapsed - 1).min(365);
+                        for offset in 1..=intermediate_days {
+                            if rec.overtime_debt_secs == 0 {
+                                break;
+                            }
+                            let d = prev + Duration::days(offset);
+                            let wd = d.weekday().num_days_from_sunday() as u8;
+                            if !policy.exempt_weekdays.contains(&wd) {
+                                rec.overtime_debt_secs =
+                                    rec.overtime_debt_secs.saturating_sub(paydown_secs);
+                            }
+                        }
+                    } else {
+                        // Clock moved backwards: preserve existing debt and still commit pending debt.
+                        rec.overtime_debt_secs = rec
+                            .overtime_debt_secs
+                            .saturating_add(pending_new_debt)
+                            .min(max_debt_secs);
+                    }
+                } else {
+                    // Fallback if day_key could not be parsed.
+                    rec.overtime_debt_secs = rec
+                        .overtime_debt_secs
+                        .saturating_sub(paydown_secs)
+                        .saturating_add(pending_new_debt)
+                        .min(max_debt_secs);
+                }
+            } else {
                 rec.overtime_debt_secs = 0;
             }
+
             rec.day_key = today;
             rec.used_today_secs = 0;
             rec.active_overtime_secs = 0;
+            rec.active_extra_time_secs = 0;
+            rec.active_extra_debt_secs = 0;
             rec.draining_match = false;
+            rec.in_extra_time = false;
             rec.expired_today = false;
         }
 
@@ -464,26 +658,8 @@ impl UsageLedger {
     ) -> (u64, u64, bool) {
         let policy = limit.budget.effective_policy();
         let weekday = now.weekday().num_days_from_sunday() as u8;
-        let rec = self.roll_windows_if_needed(rule_id, limit.carry_over_debt, now);
-
-        // Determine nominal daily ceiling for progress bar denominator.
-        let mut nominal_daily_secs = u64::MAX;
-        for cap in &policy.caps {
-            let cap_secs = (cap.minutes as u64) * 60;
-            match cap.window {
-                CapWindow::Daily | CapWindow::RollingHours { .. } => {
-                    nominal_daily_secs = nominal_daily_secs.min(cap_secs);
-                }
-                CapWindow::Weekly => {
-                    if nominal_daily_secs == u64::MAX {
-                        nominal_daily_secs = cap_secs;
-                    }
-                }
-            }
-        }
-        if nominal_daily_secs == u64::MAX {
-            nominal_daily_secs = 2 * 3600;
-        }
+        let nominal_daily_secs = nominal_daily_budget_secs(&policy);
+        let rec = self.roll_windows_if_needed(rule_id, limit, now);
 
         if policy.exempt_weekdays.contains(&weekday) {
             return (nominal_daily_secs, nominal_daily_secs, true);
@@ -537,14 +713,24 @@ impl UsageLedger {
         if exempt {
             let rec = self.rules.entry(rule_id).or_default();
             rec.draining_match = false;
+            rec.in_extra_time = false;
             rec.expired_today = false;
             return PlaytimeChipState::Playing;
         }
 
+        let policy = limit.budget.effective_policy();
+        let max_debt_secs = daily_paydown_secs(&policy).saturating_mul(MAX_OVERTIME_DEBT_DAYS);
         let max_overtime_secs = (limit.max_overtime_minutes as u64) * 60;
         let rec = self.rules.entry(rule_id).or_default();
 
         if rec.expired_today {
+            return PlaytimeChipState::Overtime;
+        }
+
+        // Launch gate: if a non-match-aware (or non-draining) game is started when there is
+        // already 0m remaining today, block immediately instead of granting ExtraTime.
+        if remaining_before == 0 && !rec.draining_match && !rec.in_extra_time {
+            rec.expired_today = true;
             return PlaytimeChipState::Overtime;
         }
 
@@ -573,34 +759,58 @@ impl UsageLedger {
         let remaining_after = remaining_before.saturating_sub(delta_secs);
         if remaining_after > 0 {
             rec.draining_match = false;
+            rec.in_extra_time = false;
             return PlaytimeChipState::Playing;
         }
 
-        // Budget exhausted. Check if we should wait for an active match to finish.
-        if limit.wait_for_match_end && has_first_class_detector && in_match {
-            let overtime_delta = delta_secs.saturating_sub(remaining_before);
-            rec.active_overtime_secs = rec.active_overtime_secs.saturating_add(overtime_delta);
-            if rec.active_overtime_secs >= max_overtime_secs && max_overtime_secs > 0 {
-                rec.draining_match = false;
-                rec.expired_today = true;
-                return PlaytimeChipState::Overtime;
+        // Budget exhausted.
+        // 1. Match-aware games: wait cleanly for the active match to finish, then cut immediately.
+        if limit.wait_for_match_end && has_first_class_detector {
+            if in_match {
+                let overtime_delta = delta_secs.saturating_sub(remaining_before);
+                rec.active_overtime_secs = rec.active_overtime_secs.saturating_add(overtime_delta);
+                if rec.active_overtime_secs >= max_overtime_secs && max_overtime_secs > 0 {
+                    rec.draining_match = false;
+                    rec.expired_today = true;
+                    return PlaytimeChipState::Overtime;
+                }
+                rec.draining_match = true;
+                rec.in_extra_time = false;
+                return PlaytimeChipState::FinishingMatch;
             }
-            rec.draining_match = true;
-            return PlaytimeChipState::FinishingMatch;
+            rec.draining_match = false;
+            rec.in_extra_time = false;
+            rec.expired_today = true;
+            return PlaytimeChipState::Overtime;
         }
 
-        // Not in match (or no match-aware detector / disabled) -> cut immediately.
+        // 2. Non-match-aware games: no hard cut mid-session; accrue non-linear debt for future days.
+        if limit.carry_over_debt {
+            let overtime_delta = delta_secs.saturating_sub(remaining_before);
+            rec.active_extra_time_secs = rec.active_extra_time_secs.saturating_add(overtime_delta);
+            rec.active_extra_debt_secs =
+                overtime_debt_for_secs(rec.active_extra_time_secs, limit.penalty_strength)
+                    .min(max_debt_secs);
+            rec.draining_match = false;
+            rec.in_extra_time = true;
+            return PlaytimeChipState::ExtraTime;
+        }
+
+        // If debt carry-over is explicitly disabled, cut immediately.
         rec.draining_match = false;
+        rec.in_extra_time = false;
         rec.expired_today = true;
         PlaytimeChipState::Overtime
     }
 
-    /// Called when a limited game process exits cleanly. If it was draining a match,
-    /// mark it expired so relaunching stays cut until reset.
+    /// Called when a limited game process exits cleanly. If it was draining a match
+    /// or running in non-match-aware `ExtraTime`, mark it expired so relaunching stays
+    /// blocked until the next day / admin reset.
     pub fn on_game_exit(&mut self, rule_id: Uuid) {
         if let Some(rec) = self.rules.get_mut(&rule_id) {
-            if rec.draining_match {
+            if rec.draining_match || rec.in_extra_time {
                 rec.draining_match = false;
+                rec.in_extra_time = false;
                 rec.expired_today = true;
             }
         }
@@ -616,7 +826,10 @@ impl UsageLedger {
         rec.rolling_buckets.clear();
         rec.overtime_debt_secs = 0;
         rec.active_overtime_secs = 0;
+        rec.active_extra_time_secs = 0;
+        rec.active_extra_debt_secs = 0;
         rec.draining_match = false;
+        rec.in_extra_time = false;
         rec.expired_today = false;
     }
 
@@ -676,6 +889,7 @@ mod tests {
             wait_for_match_end: true,
             max_overtime_minutes: 30,
             carry_over_debt: true,
+            penalty_strength: OvertimePenaltyStrength::Standard,
         };
 
         // Monday 18:00 local
@@ -703,10 +917,142 @@ mod tests {
         assert_eq!(daily, 3600);
         assert_eq!(rem, 55 * 60);
 
+        // Day after (Wednesday): Tuesday's budget absorbed the 5m debt -> full 60m restored
+        let day3 = Local.with_ymd_and_hms(2026, 11, 25, 10, 0, 0).unwrap();
+        let (rem_day3, _, _) = ledger.remaining_today(rule_id, &limit, day3);
+        assert_eq!(rem_day3, 3600);
+
         // Admin reset restores full 60m
         ledger.reset_rule(rule_id, day2);
         let (rem_after, _, _) = ledger.remaining_today(rule_id, &limit, day2);
         assert_eq!(rem_after, 3600);
+    }
+
+    #[test]
+    fn progressive_overtime_penalty_tiers() {
+        // Standard (default): 0-15m 1.0x, 15-30m 1.5x, 30-60m 2.5x, 60-120m 3.5x, 120m+ 4.5x
+        assert_eq!(
+            overtime_debt_for_secs(15 * 60, OvertimePenaltyStrength::Standard),
+            15 * 60
+        );
+        assert_eq!(
+            overtime_debt_for_secs(30 * 60, OvertimePenaltyStrength::Standard),
+            37 * 60 + 30
+        );
+        assert_eq!(
+            overtime_debt_for_secs(60 * 60, OvertimePenaltyStrength::Standard),
+            112 * 60 + 30
+        );
+        assert_eq!(
+            overtime_debt_for_secs(120 * 60, OvertimePenaltyStrength::Standard),
+            322 * 60 + 30
+        );
+
+        // Ordering check: Lenient < Standard < Strict for 60m overtime
+        let lenient = overtime_debt_for_secs(60 * 60, OvertimePenaltyStrength::Lenient);
+        let standard = overtime_debt_for_secs(60 * 60, OvertimePenaltyStrength::Standard);
+        let strict = overtime_debt_for_secs(60 * 60, OvertimePenaltyStrength::Strict);
+        assert!(lenient < standard);
+        assert!(standard < strict);
+    }
+
+    #[test]
+    fn non_match_aware_extra_time_accrues_multiday_debt_and_pays_down() {
+        let mut ledger = UsageLedger::default();
+        let rule_id = Uuid::new_v4();
+        let limit = PlaytimeLimitConfig {
+            enabled: true,
+            budget: PlaytimeBudget::Daily { hours: 2.0 },
+            wait_for_match_end: true,
+            max_overtime_minutes: 30,
+            carry_over_debt: true,
+            penalty_strength: OvertimePenaltyStrength::Standard,
+        };
+
+        // Monday: play full 2h budget + 2h overtime in a non-match-aware game (has_first_class_detector = false)
+        let mon = Local.with_ymd_and_hms(2026, 11, 23, 18, 0, 0).unwrap();
+        assert_eq!(
+            ledger.record_tick(rule_id, &limit, 110 * 60, false, false, mon),
+            PlaytimeChipState::Playing
+        );
+        // Crosses 2h budget -> enters ExtraTime (no hard cut mid-session)
+        assert_eq!(
+            ledger.record_tick(rule_id, &limit, 20 * 60, false, false, mon),
+            PlaytimeChipState::ExtraTime
+        );
+        // Plays another 110m over (total 120m overtime -> 322m 30s debt)
+        assert_eq!(
+            ledger.record_tick(rule_id, &limit, 110 * 60, false, false, mon),
+            PlaytimeChipState::ExtraTime
+        );
+        assert_eq!(
+            ledger.rules.get(&rule_id).unwrap().total_pending_debt_secs(),
+            322 * 60 + 30
+        );
+
+        // Exiting the game locks it for the rest of Monday (relaunch blocked)
+        ledger.on_game_exit(rule_id);
+        assert_eq!(
+            ledger.record_tick(rule_id, &limit, 10, false, false, mon),
+            PlaytimeChipState::Overtime
+        );
+
+        // Tuesday: 322m30s debt vs 120m daily budget -> 0m allowed, launch blocked immediately
+        let tue = Local.with_ymd_and_hms(2026, 11, 24, 10, 0, 0).unwrap();
+        let (rem_tue, _, _) = ledger.remaining_today(rule_id, &limit, tue);
+        assert_eq!(rem_tue, 0);
+        assert_eq!(
+            ledger.record_tick(rule_id, &limit, 10, false, false, tue),
+            PlaytimeChipState::Overtime
+        );
+
+        // Wednesday: Tuesday paid down 120m -> 202m30s debt left -> still 0m allowed
+        let wed = Local.with_ymd_and_hms(2026, 11, 25, 10, 0, 0).unwrap();
+        let (rem_wed, _, _) = ledger.remaining_today(rule_id, &limit, wed);
+        assert_eq!(rem_wed, 0);
+
+        // Thursday: Wednesday paid down another 120m -> 82m30s debt left -> 37m30s playable!
+        let thu = Local.with_ymd_and_hms(2026, 11, 26, 10, 0, 0).unwrap();
+        let (rem_thu, _, _) = ledger.remaining_today(rule_id, &limit, thu);
+        assert_eq!(rem_thu, 37 * 60 + 30);
+
+        // Friday: debt fully cleared -> full 2h playable
+        let fri = Local.with_ymd_and_hms(2026, 11, 27, 10, 0, 0).unwrap();
+        let (rem_fri, _, _) = ledger.remaining_today(rule_id, &limit, fri);
+        assert_eq!(rem_fri, 120 * 60);
+    }
+
+    #[test]
+    fn multiday_debt_pays_down_when_pc_is_off_and_skips_exempt_days() {
+        let mut ledger = UsageLedger::default();
+        let rule_id = Uuid::new_v4();
+        let expr = "2h per day, except sunday".to_string();
+        let parsed = parse_custom_budget(&expr).unwrap();
+        let limit = PlaytimeLimitConfig {
+            enabled: true,
+            budget: PlaytimeBudget::Custom {
+                expression: expr,
+                parsed,
+            },
+            wait_for_match_end: true,
+            max_overtime_minutes: 30,
+            carry_over_debt: true,
+            penalty_strength: OvertimePenaltyStrength::Standard,
+        };
+
+        // Saturday 2026-11-21: 2h budget + 2h overtime -> 322m30s debt
+        let sat = Local.with_ymd_and_hms(2026, 11, 21, 18, 0, 0).unwrap();
+        assert_eq!(
+            ledger.record_tick(rule_id, &limit, 240 * 60, false, false, sat),
+            PlaytimeChipState::ExtraTime
+        );
+
+        // Jump straight to Wednesday 2026-11-25 (PC was off Sun, Mon, Tue).
+        // Sunday is exempt (no paydown), Monday pays 120m, Tuesday pays 120m -> 82m30s debt left on Wed.
+        let wed = Local.with_ymd_and_hms(2026, 11, 25, 10, 0, 0).unwrap();
+        let (rem_wed, _, exempt) = ledger.remaining_today(rule_id, &limit, wed);
+        assert!(!exempt);
+        assert_eq!(rem_wed, 37 * 60 + 30);
     }
 
     #[test]
@@ -724,6 +1070,7 @@ mod tests {
             wait_for_match_end: true,
             max_overtime_minutes: 30,
             carry_over_debt: true,
+            penalty_strength: OvertimePenaltyStrength::Standard,
         };
 
         // Sunday 2026-11-22

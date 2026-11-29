@@ -208,12 +208,7 @@ pub async fn run_playtime_loop(
                 .usage_ledger
                 .rules
                 .get(&rule_id)
-                .map(|r| {
-                    (
-                        r.used_today_secs,
-                        r.overtime_debt_secs.saturating_add(r.active_overtime_secs),
-                    )
-                })
+                .map(|r| (r.used_today_secs, r.total_pending_debt_secs()))
                 .unwrap_or((0, 0));
 
             let now_expired = limits_active && chip_state == PlaytimeChipState::Overtime;

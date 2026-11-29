@@ -581,7 +581,7 @@ export component AllowedView inherits CurbScrollView {
                                         border-radius: 9px;
                                         background: !rule.playtime-active || rule.playtime-chip-state == 0
                                             ? Theme.green-soft
-                                            : rule.playtime-chip-state == 1
+                                            : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
                                                 ? Theme.amber-soft
                                                 : Theme.red-soft;
                                         HorizontalLayout {
@@ -593,10 +593,12 @@ export component AllowedView inherits CurbScrollView {
                                                     ? "Playing"
                                                     : rule.playtime-chip-state == 1
                                                         ? "Finishing Match"
-                                                        : "Overtime";
+                                                        : rule.playtime-chip-state == 3
+                                                            ? "Overtime"
+                                                            : "Out of Time";
                                                 color: !rule.playtime-active || rule.playtime-chip-state == 0
                                                     ? Theme.green-text
-                                                    : rule.playtime-chip-state == 1
+                                                    : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
                                                         ? Theme.amber-text
                                                         : Theme.red-text;
                                                 font-size: 11px;
@@ -610,7 +612,7 @@ export component AllowedView inherits CurbScrollView {
                                         text: rule.playtime-sub-meta;
                                         color: rule.playtime-active && rule.playtime-chip-state == 2
                                             ? Theme.red-text
-                                            : rule.playtime-active && rule.playtime-chip-state == 1
+                                            : rule.playtime-active && (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
                                                 ? Theme.amber-text
                                                 : Theme.text-sec;
                                         font-size: 11px;
@@ -669,30 +671,34 @@ export component AllowedView inherits CurbScrollView {
                                     }
                                 }
 
-                                if rule.playtime-enabled && rule.needs-reapproval: Rectangle {
-                                    height: 18px;
-                                    border-radius: 4px;
-                                    background: Theme.amber-soft;
-                                    border-width: 1px;
-                                    border-color: Theme.amber-solid;
+                                if rule.playtime-enabled && rule.needs-reapproval: HorizontalLayout {
+                                    alignment: start;
 
-                                    HorizontalLayout {
-                                        padding-left: 6px;
-                                        padding-right: 6px;
-                                        spacing: 4px;
-                                        alignment: center;
-                                        cross-axis-alignment: center;
+                                    Rectangle {
+                                        height: 18px;
+                                        border-radius: 4px;
+                                        background: Theme.amber-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.amber-solid;
 
-                                        WarnIcon {
-                                            color: Theme.amber-text;
-                                            size: 10px;
-                                        }
-                                        Text {
-                                            text: "Re-approve update";
-                                            color: Theme.amber-text;
-                                            font-size: 10px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: 4px;
+                                            alignment: center;
+                                            cross-axis-alignment: center;
+
+                                            WarnIcon {
+                                                color: Theme.amber-text;
+                                                size: 10px;
+                                            }
+                                            Text {
+                                                text: "Re-approve update";
+                                                color: Theme.amber-text;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                 }
@@ -747,12 +753,12 @@ export component AllowedView inherits CurbScrollView {
                         x: 0;
                         y: 0;
                         height: 100%;
-                        width: rule.playtime-chip-state == 1
+                        width: (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
                             ? parent.width
                             : parent.width * Math.clamp(rule.playtime-remaining-pct, 0.0, 1.0);
                         background: rule.playtime-chip-state == 0
                             ? Theme.green-switch
-                            : rule.playtime-chip-state == 1
+                            : (rule.playtime-chip-state == 1 || rule.playtime-chip-state == 3)
                                 ? Theme.amber-solid
                                 : Theme.red-solid;
                     }

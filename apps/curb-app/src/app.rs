@@ -188,7 +188,7 @@ struct AppController {
     busy_rules: HashSet<Uuid>,
     deleting_rule: Option<Uuid>,
     allowing_blocked: Option<Uuid>,
-    notified_reapproval_ids: RefCell<HashSet<Uuid>>,
+    notified_reapproval_ids: RefCell<HashMap<Option<Uuid>, HashSet<Uuid>>>,
 
     // Picker state
     running_apps: Vec<RunningAppInfo>,
@@ -284,7 +284,7 @@ pub fn create_main_window(
         busy_rules: HashSet::new(),
         deleting_rule: None,
         allowing_blocked: None,
-        notified_reapproval_ids: RefCell::new(HashSet::new()),
+        notified_reapproval_ids: RefCell::new(HashMap::new()),
         running_apps: Vec::new(),
         steam_games: Vec::new(),
         loading_running: false,
@@ -885,25 +885,36 @@ impl AppController {
         win.set_playtime_limits_enabled(snap.config.playtime_limits_enabled);
         win.set_has_any_playtime_limits(has_any_limits);
 
-        // Track newly flagged hash-verified rules that require re-approval and notify via toast.
+        // Track newly flagged hash-verified rules per device (local vs remote peer)
+        // so switching devices does not re-trigger toasts.
         let reapproval_set: HashSet<Uuid> =
             snap.reapproval_needed_rule_ids.iter().copied().collect();
-        let newly_flagged_name: Option<String> = {
-            let mut notified = self.notified_reapproval_ids.borrow_mut();
+        let device_key = active_remote.as_ref().map(|p| p.id);
+        let newly_flagged_names: Vec<String> = {
+            let mut by_device = self.notified_reapproval_ids.borrow_mut();
+            let notified = by_device.entry(device_key).or_default();
             notified.retain(|id| reapproval_set.contains(id));
-            let mut first_new = None;
+            let mut names = Vec::new();
             for id in &snap.reapproval_needed_rule_ids {
-                if notified.insert(*id) && first_new.is_none() {
+                if notified.insert(*id) {
                     if let Some(rule) = snap.config.rules.iter().find(|r| r.id == *id) {
-                        first_new = Some(rule.name.clone());
+                        names.push(rule.name.clone());
                     }
                 }
             }
-            first_new
+            names
         };
-        if let Some(name) = newly_flagged_name {
+        if !newly_flagged_names.is_empty() {
             let gen_id = self.gen_id;
-            let msg = format!("{name} was updated and requires re-approval");
+            let msg = if newly_flagged_names.len() == 1 {
+                format!("{} was updated and requires re-approval", newly_flagged_names[0])
+            } else {
+                format!(
+                    "{} and {} other app(s) were updated and require re-approval",
+                    newly_flagged_names[0],
+                    newly_flagged_names.len() - 1
+                )
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(gen_id, |c| c.show_toast(msg));
             });
@@ -950,6 +961,7 @@ impl AppController {
                         curb_core::playtime::PlaytimeChipState::Playing => 0,
                         curb_core::playtime::PlaytimeChipState::FinishingMatch => 1,
                         curb_core::playtime::PlaytimeChipState::Overtime => 2,
+                        curb_core::playtime::PlaytimeChipState::ExtraTime => 3,
                     })
                     .unwrap_or(0);
 
@@ -958,6 +970,11 @@ impl AppController {
                         (st.remaining_today_secs as f32 / st.daily_budget_secs as f32).clamp(0.0, 1.0)
                     } else {
                         1.0
+                    };
+                    let full_days_off = if st.daily_budget_secs > 0 {
+                        st.overtime_debt_secs / st.daily_budget_secs
+                    } else {
+                        0
                     };
                     let meta = if !st.limits_active {
                         "Limit off".to_string()
@@ -969,26 +986,51 @@ impl AppController {
                                 format!("{} left today", format_playtime_secs(st.remaining_today_secs))
                             }
                             curb_core::playtime::PlaytimeChipState::FinishingMatch => {
-                                format!(
-                                    "0m left · +{} carried",
-                                    format_playtime_secs(st.overtime_debt_secs)
-                                )
+                                "0m left · finishing match".to_string()
                             }
-                            curb_core::playtime::PlaytimeChipState::Overtime => {
-                                if st.overtime_debt_secs > 0 {
+                            curb_core::playtime::PlaytimeChipState::ExtraTime => {
+                                if full_days_off >= 2 {
+                                    format!("{full_days_off} days off after this")
+                                } else if full_days_off == 1 {
+                                    "1 day off after this".to_string()
+                                } else if st.overtime_debt_secs > 0 {
                                     format!(
-                                        "Internet cut · −{} next day",
+                                        "−{} from tomorrow",
                                         format_playtime_secs(st.overtime_debt_secs)
                                     )
                                 } else {
-                                    "Internet cut".to_string()
+                                    "Using tomorrow's time".to_string()
+                                }
+                            }
+                            curb_core::playtime::PlaytimeChipState::Overtime => {
+                                if full_days_off >= 2 {
+                                    format!("Paused · {full_days_off} days off")
+                                } else if full_days_off == 1 {
+                                    "Paused · 1 day off".to_string()
+                                } else if st.overtime_debt_secs > 0 {
+                                    format!(
+                                        "Paused · −{} tomorrow",
+                                        format_playtime_secs(st.overtime_debt_secs)
+                                    )
+                                } else {
+                                    "Paused until tomorrow".to_string()
                                 }
                             }
                         }
                     };
-                    let used = if st.overtime_debt_secs > 0 {
+                    let used = if full_days_off >= 2 {
                         format!(
-                            "Used today: {} (+{} debt)",
+                            "Used today: {} · {full_days_off} days off",
+                            format_playtime_secs(st.used_today_secs)
+                        )
+                    } else if full_days_off == 1 {
+                        format!(
+                            "Used today: {} · 1 day off",
+                            format_playtime_secs(st.used_today_secs)
+                        )
+                    } else if st.overtime_debt_secs > 0 {
+                        format!(
+                            "Used today: {} · −{} tomorrow",
                             format_playtime_secs(st.used_today_secs),
                             format_playtime_secs(st.overtime_debt_secs)
                         )
@@ -2047,12 +2089,17 @@ impl AppController {
         self.sync_all();
 
         let gen_id = self.gen_id;
+        let target_peer_id = self.backend.active_remote_peer().map(|p| p.id);
         let backend = self.backend.clone();
         self.backend.spawn(async move {
             let res = backend.reapprove_rule(tok, id).await;
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(gen_id, |c| {
                     c.busy_rules.remove(&id);
+                    if c.backend.active_remote_peer().map(|p| p.id) != target_peer_id {
+                        c.sync_all();
+                        return;
+                    }
                     match res {
                         Ok(snap) => {
                             c.snapshot = Some(snap);

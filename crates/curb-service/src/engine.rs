@@ -53,6 +53,10 @@ pub struct ProcessMatch {
     /// SHA-256 (app updated). Network access is restricted to previously observed
     /// domains; attempting any new destination flags the rule for re-approval.
     pub updated_hash_fallback: bool,
+    /// Optional override SHA-256 for the updated target binary (used e.g. on Linux
+    /// Proton where the socket belongs to `wine64-preloader` but the hash rule
+    /// tracks the Windows `.exe`).
+    pub observed_sha256: Option<String>,
 }
 
 /// Represents an allowed running process currently tracked by `curb-service`.
@@ -66,6 +70,7 @@ pub struct TrackedProcess {
     pub network: NetworkPolicy,
     pub allow_subprocesses: curb_core::config::SubprocessPolicy,
     pub is_hash_exact: bool,
+    pub updated_hash_fallback: bool,
     pub dynamic_filter_ids: Vec<u64>,
 }
 
@@ -222,21 +227,24 @@ impl EngineState {
                     .usage_ledger
                     .remaining_today(rule.id, limit, now_local);
                 let rec = self.usage_ledger.rules.get(&rule.id);
-                let (used_today_secs, overtime_debt_secs, draining, expired) = rec
+                let (used_today_secs, overtime_debt_secs, draining, in_extra_time, expired) = rec
                     .map(|r| {
                         (
                             r.used_today_secs,
-                            r.overtime_debt_secs.saturating_add(r.active_overtime_secs),
+                            r.total_pending_debt_secs(),
                             r.draining_match,
+                            r.in_extra_time,
                             r.expired_today,
                         )
                     })
-                    .unwrap_or((0, 0, false, false));
+                    .unwrap_or((0, 0, false, false, false));
 
                 let chip_state = if !limits_active || is_exempt_today {
                     PlaytimeChipState::Playing
                 } else if draining {
                     PlaytimeChipState::FinishingMatch
+                } else if in_extra_time {
+                    PlaytimeChipState::ExtraTime
                 } else if expired || remaining_today_secs == 0 {
                     PlaytimeChipState::Overtime
                 } else {
@@ -317,6 +325,7 @@ impl EngineState {
                 subprocesses: curb_core::config::SubprocessPolicy::AnyExceptRestricted,
                 is_hash_exact: false,
                 updated_hash_fallback: false,
+                observed_sha256: None,
             });
         }
 
@@ -333,6 +342,7 @@ impl EngineState {
                     subprocesses: rule.subprocesses,
                     is_hash_exact: false,
                     updated_hash_fallback: false,
+                    observed_sha256: None,
                 });
             }
         }
@@ -350,6 +360,7 @@ impl EngineState {
                     subprocesses: rule.subprocesses,
                     is_hash_exact: rule.matcher.is_hash(),
                     updated_hash_fallback: false,
+                    observed_sha256: None,
                 });
             }
         }
@@ -388,6 +399,7 @@ impl EngineState {
                     subprocesses: curb_core::config::SubprocessPolicy::Disabled,
                     is_hash_exact: false,
                     updated_hash_fallback: true,
+                    observed_sha256: Some(identity.sha256.clone()),
                 });
             }
         }
@@ -406,6 +418,7 @@ impl EngineState {
                         subprocesses: parent.allow_subprocesses,
                         is_hash_exact: parent.is_hash_exact,
                         updated_hash_fallback: false,
+                        observed_sha256: None,
                     });
                 }
             }
@@ -413,11 +426,23 @@ impl EngineState {
 
         // 3. Install-directory helper inheritance for apps/games whose initial launcher
         // stub process already exited (leaving an orphaned parent_pid on Windows).
+        // Security: for hash-verified rules, require an actively tracked exact-hash
+        // process for that rule (so dropping an arbitrary sibling binary into a
+        // hash-verified app's folder cannot bypass verification), and never mark
+        // unverified sibling binaries as `is_hash_exact` (preventing domain poisoning).
         if !curb_core::config::is_restricted_subprocess(&identity.filename) {
             for rule in &self.config.rules {
                 if !rule.enabled
                     || self.is_rule_playtime_expired(rule.id)
                     || rule.subprocesses == curb_core::config::SubprocessPolicy::Disabled
+                {
+                    continue;
+                }
+                if rule.matcher.is_hash()
+                    && !self
+                        .tracked_processes
+                        .values()
+                        .any(|t| t.rule_id == Some(rule.id) && t.is_hash_exact)
                 {
                     continue;
                 }
@@ -430,8 +455,9 @@ impl EngineState {
                             rule_label: format!("{} (helper)", rule.name),
                             network: rule.network.clone(),
                             subprocesses: rule.subprocesses,
-                            is_hash_exact: rule.matcher.is_hash(),
+                            is_hash_exact: false,
                             updated_hash_fallback: false,
+                            observed_sha256: None,
                         });
                     }
                 }
@@ -443,8 +469,9 @@ impl EngineState {
                                 rule_label: format!("{} (helper)", rule.name),
                                 network: rule.network.clone(),
                                 subprocesses: rule.subprocesses,
-                                is_hash_exact: rule.matcher.is_hash(),
+                                is_hash_exact: false,
                                 updated_hash_fallback: false,
+                                observed_sha256: None,
                             });
                         }
                     }
@@ -726,6 +753,9 @@ pub struct ServiceEngine {
     pub relay_notify: Arc<Notify>,
     /// Serializes slow password operations (Argon2) without holding `state`.
     auth_lock: Arc<Mutex<()>>,
+    /// Serializes read-modify-persist-commit operations on `config` / `auth`
+    /// without holding `state` during SQLite I/O (lock order: `auth_lock -> persist_lock -> state`).
+    persist_lock: Arc<Mutex<()>>,
     pub dns_v4_ready: Arc<AtomicBool>,
     pub dns_v6_ready: Arc<AtomicBool>,
     pub wfp_loop_active: Arc<AtomicBool>,
@@ -758,6 +788,7 @@ impl ServiceEngine {
             dns_refresh_notify: Arc::new(Notify::new()),
             relay_notify: Arc::new(Notify::new()),
             auth_lock: Arc::new(Mutex::new(())),
+            persist_lock: Arc::new(Mutex::new(())),
             dns_v4_ready: Arc::new(AtomicBool::new(false)),
             dns_v6_ready: Arc::new(AtomicBool::new(false)),
             wfp_loop_active: Arc::new(AtomicBool::new(false)),
@@ -1082,6 +1113,7 @@ impl ServiceEngine {
                 // Local users may stage new apps without unlocking, but the rule is
                 // always forced OFF (blocked) until an admin enables it, and existing
                 // rules cannot be overwritten.
+                let _persist = self.persist_lock.lock_or_recover();
                 rule.enabled = false;
                 let guard = self.state.lock_or_recover();
                 if guard.config.rules.iter().any(|r| r.id == rule.id) {
@@ -1195,6 +1227,7 @@ impl ServiceEngine {
             }
 
             IpcRequest::ResetPlaytimeLimit { token, rule_id } => {
+                let _persist = self.persist_lock.lock_or_recover();
                 let mut guard = self.state.lock_or_recover();
                 if !guard.sessions.validate_and_refresh(&token) {
                     return IpcResponse::Error {
@@ -1217,6 +1250,7 @@ impl ServiceEngine {
             }
 
             IpcRequest::ResetAllPlaytimeLimits { token } => {
+                let _persist = self.persist_lock.lock_or_recover();
                 let mut guard = self.state.lock_or_recover();
                 if !guard.sessions.validate_and_refresh(&token) {
                     return IpcResponse::Error {
@@ -1366,6 +1400,7 @@ impl ServiceEngine {
             }
 
             IpcRequest::RenameDevice { token, name } => {
+                let _persist = self.persist_lock.lock_or_recover();
                 let mut guard = self.state.lock_or_recover();
                 if !guard.sessions.validate_and_refresh(&token) {
                     return IpcResponse::Error {
@@ -1589,6 +1624,7 @@ impl ServiceEngine {
                 relay_url,
                 encrypted_backup_enabled,
             } => {
+                let _persist = self.persist_lock.lock_or_recover();
                 let mut guard = self.state.lock_or_recover();
                 if !guard.sessions.validate_and_refresh(&token) {
                     return IpcResponse::Error {
@@ -1732,6 +1768,7 @@ impl ServiceEngine {
     where
         F: FnOnce(&mut Config),
     {
+        let _persist = self.persist_lock.lock_or_recover();
         let next = {
             let mut guard = self.state.lock_or_recover();
             if !guard.sessions.validate_and_refresh(token) {
@@ -1875,6 +1912,7 @@ mod tests {
                 network: NetworkPolicy::default(),
                 allow_subprocesses: SubprocessPolicy::SameSignerOrDir,
                 is_hash_exact: false,
+                updated_hash_fallback: false,
                 dynamic_filter_ids: vec![1, 2],
             },
         );
@@ -2146,6 +2184,7 @@ mod tests {
                 wait_for_match_end: true,
                 max_overtime_minutes: 30,
                 carry_over_debt: true,
+                ..PlaytimeLimitConfig::default()
             }),
             created_at: Utc::now(),
         };
@@ -2879,6 +2918,23 @@ mod tests {
             .state
             .lock_or_recover()
             .evaluate_process_detailed(None, &rogue_bin)
+            .is_none());
+
+        // A rogue sibling binary dropped into the same folder does NOT bypass hash verification
+        // via install-directory helper inheritance when no exact-hash parent is running.
+        let rogue_sibling = BinaryIdentity {
+            path: r"C:\Games\Indie\evil_browser.exe".into(),
+            filename: "evil_browser.exe".into(),
+            sha256: "evilhash999".into(),
+            signature: None,
+            product_name: None,
+            original_filename: None,
+            file_description: None,
+        };
+        assert!(engine
+            .state
+            .lock_or_recover()
+            .evaluate_process_detailed(None, &rogue_sibling)
             .is_none());
 
         // 3. Attempting a new destination flags re-approval; snapshot exposes only the rule ID.

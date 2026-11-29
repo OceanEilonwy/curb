@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uuid::Uuid;
@@ -44,11 +44,23 @@ fn unix_now() -> i64 {
 #[cfg(unix)]
 fn restrict_file_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    if path.exists() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 #[cfg(not(unix))]
 fn restrict_file_permissions(_path: &Path) {}
+
+fn restrict_db_files(db_file: &Path) {
+    restrict_file_permissions(db_file);
+    let mut wal = db_file.as_os_str().to_os_string();
+    wal.push("-wal");
+    restrict_file_permissions(Path::new(&wal));
+    let mut shm = db_file.as_os_str().to_os_string();
+    shm.push("-shm");
+    restrict_file_permissions(Path::new(&shm));
+}
 
 /// SQLite-backed persistent store for Curb (`<data_dir>/curb.db`).
 ///
@@ -101,7 +113,24 @@ impl CurbDb {
 
         let mut db = Self { conn, path };
         db.migrate_legacy_json_if_needed(data_dir)?;
+        restrict_db_files(&db.path);
         Ok(db)
+    }
+
+    /// Opens an existing `<data_dir>/curb.db` in read-only mode without running
+    /// DDL or WAL pragmas (safe for unprivileged `curb-cli` read-only queries).
+    /// Returns `Ok(None)` if `curb.db` does not exist yet.
+    pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
+        let path = db_path(data_dir);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Some(Self { conn, path }))
     }
 
     pub fn path(&self) -> &Path {
@@ -364,8 +393,10 @@ impl CurbDb {
 
     /// One-time migration from legacy `.json` files in `data_dir` into `curb.db`.
     fn migrate_legacy_json_if_needed(&mut self, data_dir: &Path) -> Result<()> {
-        let already: Option<String> = self
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already: Option<String> = tx
             .query_row(
                 "SELECT value FROM schema_meta WHERE key = 'migrated_legacy_json'",
                 [],
@@ -387,7 +418,6 @@ impl CurbDb {
 
         let mut migrated_files: Vec<PathBuf> = Vec::new();
         let now = unix_now();
-        let tx = self.conn.transaction()?;
 
         for (filename, key) in kv_files {
             let file_path = data_dir.join(filename);
@@ -465,6 +495,24 @@ pub struct OwnWriteRevisions {
     pub config: AtomicI64,
     pub usage: AtomicI64,
     pub auth: AtomicI64,
+    /// Non-zero while `AsyncDbWriter` is mid-commit and has not yet updated the
+    /// revision atomics above; `ExternalDbWatcher::poll()` defers while non-zero.
+    pub in_flight: AtomicUsize,
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 enum WriterMsg {
@@ -515,6 +563,7 @@ impl AsyncDbWriter {
             config: AtomicI64::new(cfg_rev),
             usage: AtomicI64::new(usage_rev),
             auth: AtomicI64::new(auth_rev),
+            in_flight: AtomicUsize::new(0),
         });
         let (tx, rx) = mpsc::channel::<WriterMsg>();
         let revs_bg = own_revs.clone();
@@ -651,23 +700,30 @@ fn run_writer_loop(
         for msg in batch {
             match msg {
                 WriterMsg::SaveConfig(cfg, ack) => {
+                    let _g = InFlightGuard::enter(&own_revs.in_flight);
                     let res = db.save_config(&cfg).map(|rev| {
                         own_revs.config.store(rev, Ordering::Release);
                     });
                     if let Some(tx) = ack {
                         let _ = tx.send(res);
+                    } else if let Err(e) = res {
+                        eprintln!("curb-db-writer: failed to save config: {e}");
                     }
                 }
                 WriterMsg::SaveAuth(auth, ack) => {
+                    let _g = InFlightGuard::enter(&own_revs.in_flight);
                     let res = db.save_auth(&auth).map(|rev| {
                         own_revs.auth.store(rev, Ordering::Release);
                     });
                     if let Some(tx) = ack {
                         let _ = tx.send(res);
+                    } else if let Err(e) = res {
+                        eprintln!("curb-db-writer: failed to save auth: {e}");
                     }
                 }
                 WriterMsg::SaveUsage(ledger, Some(tx)) => {
                     latest_async_usage = None;
+                    let _g = InFlightGuard::enter(&own_revs.in_flight);
                     let res = db.save_usage(&ledger).map(|rev| {
                         own_revs.usage.store(rev, Ordering::Release);
                     });
@@ -697,7 +753,9 @@ fn run_writer_loop(
                 }
                 WriterMsg::ClearObservedDomains(rule_id) => {
                     pending_domains.remove(&rule_id);
-                    let _ = db.clear_observed_domains(rule_id);
+                    if let Err(e) = db.clear_observed_domains(rule_id) {
+                        eprintln!("curb-db-writer: failed to clear observed domains: {e}");
+                    }
                 }
                 WriterMsg::Flush(tx) => {
                     flushes.push(tx);
@@ -709,19 +767,30 @@ fn run_writer_loop(
         }
 
         if let Some(ledger) = latest_async_usage {
-            if let Ok(rev) = db.save_usage(&ledger) {
-                own_revs.usage.store(rev, Ordering::Release);
+            let _g = InFlightGuard::enter(&own_revs.in_flight);
+            match db.save_usage(&ledger) {
+                Ok(rev) => own_revs.usage.store(rev, Ordering::Release),
+                Err(e) => eprintln!("curb-db-writer: failed to save usage: {e}"),
             }
         }
         if let Some(cfg) = latest_async_sync {
-            let _ = db.save_sync_config(&cfg);
+            if let Err(e) = db.save_sync_config(&cfg) {
+                eprintln!("curb-db-writer: failed to save sync_config: {e}");
+            }
         }
         if let Some(invites) = latest_async_invites {
-            let _ = db.save_pending_invites(&invites);
+            if let Err(e) = db.save_pending_invites(&invites) {
+                eprintln!("curb-db-writer: failed to save pending_invites: {e}");
+            }
         }
         for (rule_id, domains) in pending_domains {
-            let _ = db.record_observed_domains(rule_id, &domains, MAX_OBSERVED_DOMAINS_PER_RULE);
+            if let Err(e) =
+                db.record_observed_domains(rule_id, &domains, MAX_OBSERVED_DOMAINS_PER_RULE)
+            {
+                eprintln!("curb-db-writer: failed to record observed domains: {e}");
+            }
         }
+        restrict_db_files(db.path());
 
         for tx in flushes {
             let _ = tx.send(());
@@ -769,34 +838,44 @@ impl ExternalDbWatcher {
     /// Checks whether another process modified `config`, `usage`, or `auth` since the
     /// last poll, ignoring writes committed by our own [`AsyncDbWriter`].
     pub fn poll(&mut self) -> ExternalChanges {
+        // Defer polling while our own writer is between SQLite commit and updating
+        // `own_revs`, without advancing `last_data_version`.
+        if self.own_revs.in_flight.load(Ordering::Acquire) > 0 {
+            return ExternalChanges::default();
+        }
         let Ok(ver) = self.reader.data_version() else {
             return ExternalChanges::default();
         };
         if ver == self.last_data_version {
             return ExternalChanges::default();
         }
-        self.last_data_version = ver;
 
         let Ok((cfg_rev, usage_rev, auth_rev)) = self.reader.tracked_revisions() else {
             return ExternalChanges::default();
         };
+        // Re-check `in_flight` after reading revisions so we never misclassify a commit
+        // that started while we were querying `tracked_revisions`.
+        if self.own_revs.in_flight.load(Ordering::Acquire) > 0 {
+            return ExternalChanges::default();
+        }
+        self.last_data_version = ver;
 
         let mut changes = ExternalChanges::default();
         if cfg_rev != self.seen_config {
             self.seen_config = cfg_rev;
-            if cfg_rev != self.own_revs.config.load(Ordering::Acquire) {
+            if cfg_rev > self.own_revs.config.load(Ordering::Acquire) {
                 changes.config = true;
             }
         }
         if usage_rev != self.seen_usage {
             self.seen_usage = usage_rev;
-            if usage_rev != self.own_revs.usage.load(Ordering::Acquire) {
+            if usage_rev > self.own_revs.usage.load(Ordering::Acquire) {
                 changes.usage = true;
             }
         }
         if auth_rev != self.seen_auth {
             self.seen_auth = auth_rev;
-            if auth_rev != self.own_revs.auth.load(Ordering::Acquire) {
+            if auth_rev > self.own_revs.auth.load(Ordering::Acquire) {
                 changes.auth = true;
             }
         }

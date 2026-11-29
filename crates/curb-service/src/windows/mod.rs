@@ -628,6 +628,7 @@ mod runtime {
                                 network: m.network,
                                 allow_subprocesses: m.subprocesses,
                                 is_hash_exact: m.is_hash_exact,
+                                updated_hash_fallback: m.updated_hash_fallback,
                                 dynamic_filter_ids: Vec::new(),
                             },
                         );
@@ -684,11 +685,13 @@ mod runtime {
             };
             let verdict = {
                 let guard = engine.state.lock_or_recover();
-                guard.evaluate_process(None, &identity)
+                guard.evaluate_process_detailed(None, &identity)
             };
-            if let Some((_label, network, _sub)) = verdict {
-                active_learned.insert(identity.path.clone());
-                verified_proactive.push((identity, network));
+            if let Some(m) = verdict {
+                if !m.updated_hash_fallback {
+                    active_learned.insert(identity.path.clone());
+                    verified_proactive.push((identity, m.network));
+                }
             }
         }
         st.learned_paths = active_learned;
@@ -707,15 +710,8 @@ mod runtime {
                         active_hash_pids.insert(*pid, rid);
                     }
                 }
-                let updated_hash_rule = if !t.is_hash_exact {
-                    t.rule_id.and_then(|rid| {
-                        guard
-                            .config
-                            .rules
-                            .iter()
-                            .find(|r| r.id == rid && r.matcher.is_hash() && !r.matcher.matches(&t.identity))
-                            .map(|_| (rid, t.identity.sha256.clone()))
-                    })
+                let updated_hash_rule = if t.updated_hash_fallback {
+                    t.rule_id.map(|rid| (rid, t.identity.sha256.clone()))
                 } else {
                     None
                 };
