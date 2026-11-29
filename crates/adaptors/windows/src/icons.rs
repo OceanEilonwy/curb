@@ -7,7 +7,6 @@ use std::sync::{Mutex, OnceLock};
 use curb_core::adaptors::{AppIcon, AppIconRequest};
 use curb_core::presets::{PresetHost, RegistryRoot};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,

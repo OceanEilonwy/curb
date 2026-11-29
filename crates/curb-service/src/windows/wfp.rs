@@ -660,7 +660,7 @@ impl WfpController {
             let mut raw = app_blob as *mut std::ffi::c_void;
             FwpmFreeMemory0(&mut raw);
             if !user_sd_raw.0.is_null() {
-                let _ = LocalFree(HLOCAL(user_sd_raw.0));
+                let _ = LocalFree(Some(HLOCAL(user_sd_raw.0)));
             }
         }
 

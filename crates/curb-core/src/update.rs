@@ -894,6 +894,7 @@ mod e2e_tests {
         sha256_override: Option<String>,
     }
 
+    #[cfg(target_os = "linux")]
     fn build_linux_release_tar_gz(version: &str) -> Vec<u8> {
         let mut buf = Vec::new();
         {
