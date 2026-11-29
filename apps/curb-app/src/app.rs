@@ -983,10 +983,19 @@ impl AppController {
                 };
                 let status = status_by_id.get(&r.id).copied();
                 let fc_info = app_id.and_then(|id| registry.info(id));
-                let first_class = status.map(|s| s.first_class).unwrap_or(fc_info.is_some());
+                let presence_connected = snap.config.presence_accounts.has_any_connected();
+                let first_class = status
+                    .map(|s| s.first_class)
+                    .unwrap_or(fc_info.is_some() && presence_connected);
                 let detector_name = status
                     .and_then(|s| s.detector_name.clone())
-                    .or_else(|| fc_info.map(|i| i.plugin_name.to_string()))
+                    .or_else(|| {
+                        if first_class {
+                            fc_info.map(|i| i.plugin_name.to_string())
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_default();
 
                 let limit = r.playtime_limit.as_ref();

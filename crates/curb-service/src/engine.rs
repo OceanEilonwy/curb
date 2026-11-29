@@ -216,6 +216,7 @@ impl EngineState {
     pub fn refresh_playtime_statuses(&mut self) {
         let now_local = Local::now();
         let registry = curb_games::DetectorRegistry::default();
+        let presence_connected = self.config.presence_accounts.has_any_connected();
         let mut next = HashMap::new();
 
         for rule in &self.config.rules {
@@ -224,8 +225,12 @@ impl EngineState {
                 _ => None,
             };
             let fc_info = app_id.and_then(|id| registry.info(id));
-            let first_class = fc_info.is_some();
-            let detector_name = fc_info.map(|i| i.plugin_name.to_string());
+            let first_class = fc_info.is_some() && presence_connected;
+            let detector_name = if first_class {
+                fc_info.map(|i| i.plugin_name.to_string())
+            } else {
+                None
+            };
             let prev_telemetry = self
                 .playtime_statuses
                 .get(&rule.id)
@@ -2291,10 +2296,28 @@ mod tests {
             file_description: None,
         };
 
-        // Initially allowed (full 1h budget remaining) and recognized as first-class.
+        // Initially allowed (full 1h budget remaining) and NOT match-aware until an account is connected.
         {
             let guard = engine.state.lock_or_recover();
             assert!(guard.evaluate_process(None, &halo_bin).is_some());
+            assert!(!guard.playtime_statuses[&rule_id].first_class);
+        }
+
+        // Connect Xbox Live -> Halo MCC is now recognized as match-aware (first_class).
+        let _ = engine.handle_request(IpcRequest::SetPresenceAccounts {
+            token: token.clone(),
+            accounts: curb_core::config::PresenceAccountsConfig {
+                xbox_xuid: Some("2533274790000001".into()),
+                xbox_gamertag: Some("Spartan117".into()),
+                xbox_refresh_token: Some("fake-refresh".into()),
+                xbox_xsts_token: Some("XBL3.0 x=uhs;fake".into()),
+                xbox_xsts_expires_at: None,
+                steam_id64: None,
+                steam_display_name: None,
+            },
+        });
+        {
+            let guard = engine.state.lock_or_recover();
             assert!(guard.playtime_statuses[&rule_id].first_class);
         }
 

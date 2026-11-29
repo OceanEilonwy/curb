@@ -541,6 +541,33 @@ pub struct PresenceAccountsConfig {
     pub xbox_xsts_expires_at: Option<String>,
 }
 
+impl PresenceAccountsConfig {
+    /// Returns `true` when an Xbox Live account is connected (XUID plus refresh or XSTS token).
+    pub fn is_xbox_connected(&self) -> bool {
+        self.xbox_xuid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && (self
+                .xbox_refresh_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .xbox_xsts_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    /// Returns `true` when a Steam account is explicitly connected via 1-click sign-in.
+    pub fn is_steam_connected(&self) -> bool {
+        self.steam_id64.is_some()
+    }
+
+    /// Returns `true` when at least one presence account (Xbox Live or Steam) is connected.
+    pub fn has_any_connected(&self) -> bool {
+        self.is_xbox_connected() || self.is_steam_connected()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     pub schema_version: u32,

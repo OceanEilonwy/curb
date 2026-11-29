@@ -87,6 +87,12 @@ pub struct PresenceConfig {
     pub xbox_api_key: Option<String>,
     /// Direct Xbox Live XSTS token (`XBL3.0 x=<uhs>;<token>`) for `userpresence.xboxlive.com`.
     pub xbox_xsts_token: Option<String>,
+    /// Optional base URL overrides (used by E2E tests with local fake Xbox Live / Steam servers).
+    pub steam_community_base_url: Option<String>,
+    pub steam_api_base_url: Option<String>,
+    pub discord_lanyard_base_url: Option<String>,
+    pub xbox_presence_base_url: Option<String>,
+    pub xbox_openxbl_base_url: Option<String>,
 }
 
 impl PresenceConfig {
@@ -104,6 +110,11 @@ impl PresenceConfig {
             xbox_xuid: non_empty_env("CURB_XBOX_XUID"),
             xbox_api_key: non_empty_env("CURB_XBOX_API_KEY"),
             xbox_xsts_token: non_empty_env("CURB_XBOX_XSTS_TOKEN"),
+            steam_community_base_url: non_empty_env("CURB_STEAM_COMMUNITY_BASE_URL"),
+            steam_api_base_url: non_empty_env("CURB_STEAM_API_BASE_URL"),
+            discord_lanyard_base_url: non_empty_env("CURB_DISCORD_LANYARD_BASE_URL"),
+            xbox_presence_base_url: non_empty_env("CURB_XBOX_PRESENCE_BASE_URL"),
+            xbox_openxbl_base_url: non_empty_env("CURB_XBOX_OPENXBL_BASE_URL"),
         }
     }
 }
@@ -373,6 +384,7 @@ pub fn parse_xbox_live_presence_json(json_text: &str) -> Option<XboxLivePresence
 /// Cached async poller for Steam API, Discord Rich Presence, and Xbox Live presence.
 pub struct PresencePoller {
     client: reqwest::Client,
+    cache_ttl: Duration,
     last_fetch: Option<Instant>,
     cached_steam: Option<SteamPresence>,
     cached_discord: Option<DiscordPresence>,
@@ -387,6 +399,10 @@ impl Default for PresencePoller {
 
 impl PresencePoller {
     pub fn new() -> Self {
+        Self::with_cache_ttl(POLL_CACHE_TTL)
+    }
+
+    pub fn with_cache_ttl(cache_ttl: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .user_agent("Curb/1.0")
@@ -394,6 +410,7 @@ impl PresencePoller {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
+            cache_ttl,
             last_fetch: None,
             cached_steam: None,
             cached_discord: None,
@@ -401,8 +418,15 @@ impl PresencePoller {
         }
     }
 
+    pub fn clear_cache(&mut self) {
+        self.last_fetch = None;
+        self.cached_steam = None;
+        self.cached_discord = None;
+        self.cached_xbox = None;
+    }
+
     /// Returns a fresh or recently cached [`PresenceSnapshot`] for `app_id`.
-    /// External APIs are queried at most once every 5 seconds.
+    /// External APIs are queried at most once every `cache_ttl` (5 seconds by default).
     pub async fn poll(
         &mut self,
         app_id: u32,
@@ -411,7 +435,7 @@ impl PresencePoller {
     ) -> PresenceSnapshot {
         let should_refresh = self
             .last_fetch
-            .is_none_or(|t| t.elapsed() >= POLL_CACHE_TTL);
+            .is_none_or(|t| t.elapsed() >= self.cache_ttl);
 
         if should_refresh {
             self.last_fetch = Some(Instant::now());
@@ -437,7 +461,12 @@ impl PresencePoller {
         // 1. Zero-key Steam Community miniprofile JSON (provides localized rich_presence).
         if steam_id64 > STEAM_ID64_BASE {
             let account_id = steam_id64 - STEAM_ID64_BASE;
-            let url = format!("https://steamcommunity.com/miniprofile/{account_id}/json");
+            let base = cfg
+                .steam_community_base_url
+                .as_deref()
+                .unwrap_or("https://steamcommunity.com")
+                .trim_end_matches('/');
+            let url = format!("{base}/miniprofile/{account_id}/json");
             if let Ok(resp) = self.client.get(&url).send().await {
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
@@ -449,8 +478,13 @@ impl PresencePoller {
 
         // 2. Optional Steam Web API GetPlayerSummaries (provides gameid, gameserverip, lobbysteamid).
         if let Some(api_key) = &cfg.steam_api_key {
+            let base = cfg
+                .steam_api_base_url
+                .as_deref()
+                .unwrap_or("https://api.steampowered.com")
+                .trim_end_matches('/');
             let url = format!(
-                "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key={api_key}&steamids={steam_id64}"
+                "{base}/ISteamUser/GetPlayerSummaries/v2/?key={api_key}&steamids={steam_id64}"
             );
             if let Ok(resp) = self.client.get(&url).send().await {
                 if resp.status().is_success() {
@@ -477,7 +511,12 @@ impl PresencePoller {
 
     async fn fetch_discord(&self, cfg: &PresenceConfig) -> Option<DiscordPresence> {
         let user_id = cfg.discord_user_id.as_deref()?;
-        let url = format!("https://api.lanyard.rest/v1/users/{user_id}");
+        let base = cfg
+            .discord_lanyard_base_url
+            .as_deref()
+            .unwrap_or("https://api.lanyard.rest")
+            .trim_end_matches('/');
+        let url = format!("{base}/v1/users/{user_id}");
         let resp = self.client.get(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
@@ -491,8 +530,13 @@ impl PresencePoller {
 
         // Prefer direct Xbox Live Presence API if an XSTS token is provided.
         if let Some(xsts) = cfg.xbox_xsts_token.as_deref() {
+            let base = cfg
+                .xbox_presence_base_url
+                .as_deref()
+                .unwrap_or("https://userpresence.xboxlive.com")
+                .trim_end_matches('/');
             let url = format!(
-                "https://userpresence.xboxlive.com/users/xuid({xuid})/devices/current/titles/current"
+                "{base}/users/xuid({xuid})/devices/current/titles/current"
             );
             let resp = self
                 .client
@@ -513,7 +557,12 @@ impl PresencePoller {
 
         // Fallback to OpenXBL if an OpenXBL API key is provided.
         if let Some(api_key) = cfg.xbox_api_key.as_deref() {
-            let url = format!("https://xbl.io/api/v2/presence/{xuid}");
+            let base = cfg
+                .xbox_openxbl_base_url
+                .as_deref()
+                .unwrap_or("https://xbl.io")
+                .trim_end_matches('/');
+            let url = format!("{base}/api/v2/presence/{xuid}");
             let resp = self
                 .client
                 .get(&url)

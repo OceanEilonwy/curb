@@ -234,8 +234,13 @@ impl LocalStandardRuntime {
                     remaining_today_secs: daily_secs,
                     used_today_secs: 0,
                     overtime_debt_secs: 0,
-                    first_class: fc.is_some(),
-                    detector_name: fc.map(|i| i.plugin_name.to_string()),
+                    first_class: fc.is_some()
+                        && guard.config.presence_accounts.has_any_connected(),
+                    detector_name: if guard.config.presence_accounts.has_any_connected() {
+                        fc.map(|i| i.plugin_name.to_string())
+                    } else {
+                        None
+                    },
                     live_telemetry: None,
                 })
             })

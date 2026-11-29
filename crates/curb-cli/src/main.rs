@@ -351,7 +351,8 @@ fn main() {
                         }
                         _ => None,
                     };
-                    let fc = app_id.is_some_and(|id| registry.is_first_class(id));
+                    let fc = app_id.is_some_and(|id| registry.is_first_class(id))
+                        && cfg.presence_accounts.has_any_connected();
                     println!(
                         " - {} [{}] : {}/{} min left today{}",
                         rule.name,

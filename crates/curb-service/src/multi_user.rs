@@ -557,6 +557,9 @@ mod tests {
                 ..Default::default()
             },
         });
+        fb.db_writer
+            .save_config_sync(fb.state.lock_or_recover().config.clone())
+            .unwrap();
 
         // First human user inherits the legacy config.
         let alice = OsUserKey::linux_uid(1000);
