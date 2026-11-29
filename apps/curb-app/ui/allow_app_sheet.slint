@@ -335,8 +335,10 @@ export component AllowAppSheet inherits Rectangle {
         // Header
         Rectangle {
             background: Theme.bg;
+            vertical-stretch: 0;
+            height: header-layout.preferred-height;
 
-            VerticalLayout {
+            header-layout := VerticalLayout {
                 // Draggable Top Row: Back | Title | Refresh
                 WindowMoveArea {
                     height: top-row.preferred-height;
@@ -766,6 +768,8 @@ export component AllowAppSheet inherits Rectangle {
         // Bottom Sticky Confirmation & Collapsible Advanced
         Rectangle {
             background: Theme.bg;
+            vertical-stretch: 0;
+            height: footer-layout.preferred-height;
 
             Rectangle {
                 y: 0;
@@ -774,7 +778,7 @@ export component AllowAppSheet inherits Rectangle {
                 background: Theme.border;
             }
 
-            VerticalLayout {
+            footer-layout := VerticalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
                 padding-top: 12px;
@@ -798,7 +802,9 @@ export component AllowAppSheet inherits Rectangle {
                         horizontal-stretch: 0;
                         height: 30px;
                         border-radius: 8px;
-                        background: c1-ta.has-hover && !root.saving ? Theme.card : transparent;
+                        background: c1-ta.has-hover && !root.saving ? Theme.card-hover : Theme.card;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
                         opacity: root.saving ? 0.55 : 1.0;
 
                         HorizontalLayout {
@@ -807,7 +813,7 @@ export component AllowAppSheet inherits Rectangle {
                             cross-axis-alignment: center;
                             Text {
                                 text: "Cancel";
-                                color: Theme.text-sec;
+                                color: Theme.text;
                                 font-size: 12px;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -1071,9 +1077,11 @@ export component AllowAppSheet inherits Rectangle {
 
                         Rectangle {
                             horizontal-stretch: 0;
-                            height: 32px;
+                            height: 34px;
                             border-radius: 8px;
-                            background: c2-ta.has-hover && !root.saving ? Theme.card : transparent;
+                            background: c2-ta.has-hover && !root.saving ? Theme.card-hover : Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
                             opacity: root.saving ? 0.55 : 1.0;
 
                             HorizontalLayout {
@@ -1082,7 +1090,7 @@ export component AllowAppSheet inherits Rectangle {
                                 cross-axis-alignment: center;
                                 Text {
                                     text: "Cancel";
-                                    color: Theme.text-sec;
+                                    color: Theme.text;
                                     font-size: 12px;
                                     font-weight: 600;
                                     vertical-alignment: center;
