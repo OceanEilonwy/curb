@@ -322,6 +322,12 @@ impl CurbBackend {
         *self.active_remote.lock().unwrap() = target;
     }
 
+    pub fn disconnect_active_remote_peer(&self) -> Option<SavedRemotePeer> {
+        let removed = self.active_remote.lock().unwrap().take()?;
+        self.remote_store.lock().unwrap().remove_peer(removed.id);
+        Some(removed)
+    }
+
     pub fn spawn<F>(&self, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -512,6 +518,11 @@ impl CurbBackend {
     }
 
     pub async fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, String> {
+        if self.active_remote_peer().is_some() {
+            return Err(
+                "Remote admins cannot view running processes on another device.".into(),
+            );
+        }
         if let Some(demo) = &self.demo {
             return Ok(demo.lock().unwrap().running_apps.clone());
         }
@@ -532,6 +543,11 @@ impl CurbBackend {
     }
 
     pub async fn list_steam_games(&self) -> Result<Vec<DiscoveredSteamGame>, String> {
+        if self.active_remote_peer().is_some() {
+            return Err(
+                "Remote admins cannot browse installed games on another device.".into(),
+            );
+        }
         if let Some(demo) = &self.demo {
             return Ok(demo.lock().unwrap().steam_games.clone());
         }
@@ -543,6 +559,11 @@ impl CurbBackend {
     }
 
     pub async fn inspect_executable(&self, path: String) -> Result<BinaryIdentity, String> {
+        if self.active_remote_peer().is_some() {
+            return Err(
+                "Remote admins cannot inspect files on another device.".into(),
+            );
+        }
         if self.demo.is_some() {
             let filename = path
                 .rsplit(['\\', '/'])
@@ -1026,6 +1047,29 @@ impl CurbBackend {
         }
     }
 
+    pub async fn add_local_rule(&self, mut rule: Rule) -> Result<ServiceSnapshot, String> {
+        if self.active_remote_peer().is_some() {
+            return Err("Only the local user can add apps on their device.".into());
+        }
+        rule.enabled = false;
+        if let Some(demo) = &self.demo {
+            let mut g = demo.lock().unwrap();
+            if g.snapshot.config.rules.iter().any(|r| r.id == rule.id) {
+                return Err("Cannot modify an existing rule without unlocking.".into());
+            }
+            g.snapshot.config.rules.insert(0, rule);
+            return Ok(g.snapshot.clone());
+        }
+        match self
+            .dispatch_request(IpcRequest::AddLocalRule { rule })
+            .await?
+        {
+            IpcResponse::Snapshot { data } => Ok(data),
+            IpcResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from Curb".into()),
+        }
+    }
+
     pub async fn delete_rule(&self, token: String, id: Uuid) -> Result<ServiceSnapshot, String> {
         if let Some(demo) = &self.demo {
             let mut g = demo.lock().unwrap();
@@ -1128,5 +1172,105 @@ impl CurbBackend {
             IpcResponse::Error { message } => Err(message),
             _ => Err("Unexpected response from Curb".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_backend_with_temp_remote_store() -> (CurbBackend, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("curb-backend-test-{}", Uuid::new_v4()));
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let local = LocalStandardRuntime::load(rt.handle().clone());
+        let backend = CurbBackend {
+            rt,
+            local,
+            demo: Some(Arc::new(Mutex::new(DemoState::new()))),
+            remote_store: Arc::new(Mutex::new(RemotePeerStore::load_from(dir.clone()))),
+            active_remote: Arc::new(Mutex::new(None)),
+        };
+        (backend, dir)
+    }
+
+    fn sample_rule(id: Uuid, enabled: bool) -> Rule {
+        Rule {
+            id,
+            name: "Obsidian".into(),
+            enabled,
+            matcher: ExecutableMatcher::Hash {
+                sha256: "deadbeef".into(),
+                filename_hint: "obsidian".into(),
+            },
+            network: NetworkPolicy::default(),
+            subprocesses: SubprocessPolicy::SameSignerOrDir,
+            exe_hint: "obsidian".into(),
+            exe_path: Some("/usr/bin/obsidian".into()),
+            playtime_limit: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn demo_add_local_rule_forces_disabled_and_rejects_overwrite() {
+        let (backend, dir) = test_backend_with_temp_remote_store();
+        let rule_id = Uuid::new_v4();
+
+        let snap = backend
+            .rt
+            .block_on(backend.add_local_rule(sample_rule(rule_id, true)))
+            .unwrap();
+        let added = snap.config.rules.iter().find(|r| r.id == rule_id).unwrap();
+        assert!(!added.enabled, "add_local_rule must force enabled=false");
+
+        let err = backend
+            .rt
+            .block_on(backend.add_local_rule(sample_rule(rule_id, true)))
+            .unwrap_err();
+        assert!(err.contains("existing rule"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_remote_peer_blocks_local_discovery_and_add_and_disconnect_restores_local() {
+        let (backend, dir) = test_backend_with_temp_remote_store();
+
+        let saved = backend.remote_store.lock().unwrap().upsert_peer(
+            "Friend PC".into(),
+            "aabbcc".into(),
+            "https://relay.example".into(),
+        );
+        backend.set_active_remote_peer(Some(saved.id));
+        assert_eq!(backend.active_remote_peer().unwrap().id, saved.id);
+
+        // Client-side privacy guards must reject process, game, file inspection, and local add while remote.
+        assert!(backend.rt.block_on(backend.list_running_apps()).is_err());
+        assert!(backend.rt.block_on(backend.list_steam_games()).is_err());
+        assert!(backend
+            .rt
+            .block_on(backend.inspect_executable("/bin/sh".into()))
+            .is_err());
+        assert!(backend
+            .rt
+            .block_on(backend.add_local_rule(sample_rule(Uuid::new_v4(), false)))
+            .is_err());
+
+        // Disconnecting removes the saved peer and switches back to local PC.
+        let removed = backend.disconnect_active_remote_peer().unwrap();
+        assert_eq!(removed.id, saved.id);
+        assert!(backend.active_remote_peer().is_none());
+        assert!(backend.saved_remote_peers().is_empty());
+
+        // Local discovery works again once disconnected.
+        assert!(backend.rt.block_on(backend.list_running_apps()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

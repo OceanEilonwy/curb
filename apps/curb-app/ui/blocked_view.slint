@@ -4,6 +4,7 @@ import { LoadingDots } from "icons.slint";
 import { AppIconBadge, CurbScrollView } from "components.slint";
 
 export component BlockedView inherits CurbScrollView {
+    in property <bool> unlocked: false;
     in property <[BlockedEventItem]> events: [];
     in property <bool> any-allowing: false;
 
@@ -124,7 +125,9 @@ export component BlockedView inherits CurbScrollView {
                             }
 
                             Text {
-                                text: ev.allowing ? "Allowing…" : "Allow";
+                                text: ev.allowing
+                                    ? (root.unlocked || ev.is-steam-community ? "Allowing…" : "Opening…")
+                                    : (root.unlocked || ev.is-steam-community ? "Allow" : "Add");
                                 color: Theme.text;
                                 font-size: 12px;
                                 font-weight: 600;

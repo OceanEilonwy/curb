@@ -890,6 +890,35 @@ impl ServiceEngine {
                 })
             }
 
+            IpcRequest::AddLocalRule { mut rule } => {
+                // Local users may stage new apps without unlocking, but the rule is
+                // always forced OFF (blocked) until an admin enables it, and existing
+                // rules cannot be overwritten.
+                rule.enabled = false;
+                let mut guard = self.state.lock_or_recover();
+                if guard.config.rules.iter().any(|r| r.id == rule.id) {
+                    return IpcResponse::Error {
+                        message: "Cannot modify an existing rule without unlocking.".into(),
+                    };
+                }
+                let mut next = guard.config.clone();
+                next.rules.insert(0, rule);
+                if let Err(e) = save_config(&guard.data_dir, &next) {
+                    return IpcResponse::Error {
+                        message: format!("Failed to persist config: {e}"),
+                    };
+                }
+                guard.config = next;
+                guard.config_version = guard.config_version.wrapping_add(1);
+                guard.sync_config.revision = guard.sync_config.revision.saturating_add(1);
+                guard.refresh_playtime_statuses();
+                let _ = save_sync_config(&guard.data_dir, &guard.sync_config);
+                let snapshot = guard.snapshot();
+                drop(guard);
+                self.notify_reconcile();
+                IpcResponse::Snapshot { data: snapshot }
+            }
+
             IpcRequest::DeleteRule { token, id } => {
                 self.mutate_config(&token, |cfg| {
                     cfg.rules.retain(|r| r.id != id);
@@ -1317,14 +1346,51 @@ impl ServiceEngine {
     }
 
     /// Handles an E2E-encrypted remote IPC request received from `from_peer` (verified via X25519 DH).
-    /// Binds `from_peer` to `UnlockAsPeer` and `RedeemInvite` so a remote caller cannot spoof
-    /// another peer's ID inside the JSON payload.
+    /// - Binds `from_peer` to `UnlockAsPeer` and `RedeemInvite` so a remote caller cannot spoof
+    ///   another peer's ID inside the JSON payload.
+    /// - Enforces host privacy: remote admins cannot inspect running processes, installed games,
+    ///   local executables, or blocked connection history, and cannot add brand-new app rules
+    ///   (only configure rules the local user has added).
     pub fn handle_remote_request(&self, from_peer: &str, req: IpcRequest) -> IpcResponse {
         match &req {
             IpcRequest::UnlockAsPeer { peer_id, .. } | IpcRequest::RedeemInvite { peer_id, .. } => {
                 if !peer_id.trim().eq_ignore_ascii_case(from_peer.trim()) {
                     return IpcResponse::Error {
                         message: "Authenticated peer ID mismatch.".into(),
+                    };
+                }
+            }
+            IpcRequest::ListRunningApps { .. } => {
+                return IpcResponse::Error {
+                    message: "Remote admins cannot view running processes on this device. Ask the user to add the app locally.".into(),
+                };
+            }
+            IpcRequest::InspectExecutable { .. } => {
+                return IpcResponse::Error {
+                    message: "Remote admins cannot inspect files on this device. Ask the user to add the app locally.".into(),
+                };
+            }
+            IpcRequest::ListSteamGames | IpcRequest::DiscoverPresetItems { .. } => {
+                return IpcResponse::Error {
+                    message: "Remote admins cannot browse installed games on this device. Ask the user to add the app locally.".into(),
+                };
+            }
+            IpcRequest::AddLocalRule { .. } => {
+                return IpcResponse::Error {
+                    message: "Only the local user can add apps on this device.".into(),
+                };
+            }
+            IpcRequest::UpsertRule { rule, .. } => {
+                let exists = self
+                    .state
+                    .lock_or_recover()
+                    .config
+                    .rules
+                    .iter()
+                    .any(|r| r.id == rule.id);
+                if !exists {
+                    return IpcResponse::Error {
+                        message: "Remote admins cannot add new apps. Ask the user to add the app locally, then enable it here.".into(),
                     };
                 }
             }
@@ -1338,7 +1404,14 @@ impl ServiceEngine {
             }
             _ => {}
         }
-        self.handle_request(req)
+        match self.handle_request(req) {
+            IpcResponse::Snapshot { mut data } => {
+                // Never expose blocked connection history (attempted apps/domains) to remote admins.
+                data.blocked_events.clear();
+                IpcResponse::Snapshot { data }
+            }
+            other => other,
+        }
     }
 
     /// Marks a pending invite as published to the relay dropbox and persists `pending_invites.json`.
@@ -2088,6 +2161,283 @@ mod tests {
             ),
             IpcResponse::Unlocked { .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_add_rule_succeeds_without_token_forces_disabled_and_cannot_overwrite() {
+        use curb_core::config::{Rule, SubprocessPolicy};
+
+        let dir = std::env::temp_dir().join(format!("curb-local-add-{}", Uuid::new_v4()));
+        let engine = ServiceEngine::new(dir.clone()).unwrap();
+
+        let rule_id = Uuid::new_v4();
+        let make_rule = |enabled: bool, name: &str| Rule {
+            id: rule_id,
+            name: name.into(),
+            enabled,
+            matcher: ExecutableMatcher::Hash {
+                sha256: "aabbcc".into(),
+                filename_hint: "discord.exe".into(),
+            },
+            network: NetworkPolicy::default(),
+            subprocesses: SubprocessPolicy::SameSignerOrDir,
+            exe_hint: "discord.exe".into(),
+            exe_path: Some("/usr/bin/discord".into()),
+            playtime_limit: None,
+            created_at: Utc::now(),
+        };
+
+        let initial_rev = engine.state.lock_or_recover().sync_config.revision;
+
+        // Even if the caller sends `enabled: true`, the service must force it to `false`.
+        match engine.handle_request(IpcRequest::AddLocalRule {
+            rule: make_rule(true, "Discord"),
+        }) {
+            IpcResponse::Snapshot { data } => {
+                assert_eq!(data.config.rules.len(), 1);
+                assert_eq!(data.config.rules[0].id, rule_id);
+                assert!(!data.config.rules[0].enabled);
+                assert!(data.remote_status.revision > initial_rev);
+            }
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
+
+        // Verify rule is persisted to disk as disabled and does NOT permit traffic yet.
+        let reloaded = EngineState::load(dir.clone()).unwrap();
+        assert_eq!(reloaded.config.rules.len(), 1);
+        assert!(!reloaded.config.rules[0].enabled);
+        let discord_id = BinaryIdentity {
+            path: "/usr/bin/discord".into(),
+            filename: "discord.exe".into(),
+            sha256: "aabbcc".into(),
+            signature: None,
+            product_name: Some("Discord".into()),
+            original_filename: None,
+            file_description: None,
+        };
+        assert!(
+            reloaded.evaluate_process(None, &discord_id).is_none(),
+            "locally added rule must remain blocked until an admin enables it"
+        );
+
+        // Attempting to overwrite an existing rule via AddLocalRule must be rejected.
+        let overwrite = engine.handle_request(IpcRequest::AddLocalRule {
+            rule: make_rule(true, "Discord Modified"),
+        });
+        assert!(matches!(overwrite, IpcResponse::Error { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_admin_privacy_blocks_processes_games_files_blocked_events_and_new_rules() {
+        use curb_core::config::{Rule, SubprocessPolicy};
+
+        let dir = std::env::temp_dir().join(format!("curb-remote-privacy-{}", Uuid::new_v4()));
+        let engine = ServiceEngine::new(dir.clone()).unwrap();
+
+        // Seed a blocked event on the host.
+        {
+            let mut guard = engine.state.lock_or_recover();
+            guard.record_blocked_event(BlockedEvent {
+                id: Uuid::new_v4(),
+                timestamp: Utc::now(),
+                app_name: "SecretBrowser".into(),
+                exe: "secret.exe".into(),
+                path: "/usr/bin/secret".into(),
+                destination: "private.example".into(),
+                signed: false,
+                signer: None,
+                is_steam_community: false,
+            });
+        }
+
+        // Local snapshot sees the blocked event.
+        match engine.handle_request(IpcRequest::GetSnapshot) {
+            IpcResponse::Snapshot { data } => assert_eq!(data.blocked_events.len(), 1),
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
+
+        // Set up a remote friend admin and unlock remotely.
+        let code = match engine.handle_request(IpcRequest::CreateInvite {
+            token: String::new(),
+            kind: InviteKind::FriendAdmin,
+        }) {
+            IpcResponse::InviteCreated { code, .. } => code,
+            other => panic!("Expected InviteCreated, got {other:?}"),
+        };
+        let friend_peer = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::RedeemInvite {
+                    code,
+                    peer_id: friend_peer.into(),
+                    name: "Alex".into(),
+                    password: "alex-password".into(),
+                },
+            ),
+            IpcResponse::InviteRedeemed { .. }
+        ));
+        let remote_token = match engine.handle_remote_request(
+            friend_peer,
+            IpcRequest::UnlockAsPeer {
+                peer_id: friend_peer.into(),
+                password: "alex-password".into(),
+            },
+        ) {
+            IpcResponse::Unlocked { token } => token,
+            other => panic!("Expected Unlocked, got {other:?}"),
+        };
+
+        // Remote snapshot must NOT leak blocked_events.
+        match engine.handle_remote_request(friend_peer, IpcRequest::GetSnapshot) {
+            IpcResponse::Snapshot { data } => assert!(data.blocked_events.is_empty()),
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
+
+        // Privacy-sensitive discovery requests must be rejected remotely.
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::ListRunningApps { visible_pids: None }
+            ),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle_remote_request(friend_peer, IpcRequest::ListSteamGames),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::DiscoverPresetItems {
+                    preset_id: "steam".into(),
+                }
+            ),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::InspectExecutable {
+                    path: "/bin/sh".into(),
+                }
+            ),
+            IpcResponse::Error { .. }
+        ));
+
+        let new_rule = Rule {
+            id: Uuid::new_v4(),
+            name: "Obsidian".into(),
+            enabled: true,
+            matcher: ExecutableMatcher::Hash {
+                sha256: "deadbeef".into(),
+                filename_hint: "obsidian".into(),
+            },
+            network: NetworkPolicy::default(),
+            subprocesses: SubprocessPolicy::SameSignerOrDir,
+            exe_hint: "obsidian".into(),
+            exe_path: Some("/usr/bin/obsidian".into()),
+            playtime_limit: None,
+            created_at: Utc::now(),
+        };
+
+        // Remote admin cannot add a new rule via AddLocalRule or UpsertRule.
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::AddLocalRule {
+                    rule: new_rule.clone(),
+                }
+            ),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle_remote_request(
+                friend_peer,
+                IpcRequest::UpsertRule {
+                    token: remote_token.clone(),
+                    rule: new_rule.clone(),
+                }
+            ),
+            IpcResponse::Error { .. }
+        ));
+
+        // Local user adds the rule (starts OFF).
+        assert!(matches!(
+            engine.handle_request(IpcRequest::AddLocalRule {
+                rule: new_rule.clone(),
+            }),
+            IpcResponse::Snapshot { .. }
+        ));
+
+        // Remote admin CAN now enable and configure that existing rule, and blocked_events stay stripped.
+        let rule_id = new_rule.id;
+        match engine.handle_remote_request(
+            friend_peer,
+            IpcRequest::UpsertRule {
+                token: remote_token.clone(),
+                rule: new_rule,
+            },
+        ) {
+            IpcResponse::Snapshot { data } => {
+                assert!(data.blocked_events.is_empty());
+                assert_eq!(data.config.rules.len(), 1);
+                assert!(data.config.rules[0].enabled);
+            }
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
+
+        // Enabled rule now permits the process on the host.
+        let obsidian_id = BinaryIdentity {
+            path: "/usr/bin/obsidian".into(),
+            filename: "obsidian".into(),
+            sha256: "deadbeef".into(),
+            signature: None,
+            product_name: Some("Obsidian".into()),
+            original_filename: None,
+            file_description: None,
+        };
+        assert!(
+            engine
+                .state
+                .lock_or_recover()
+                .evaluate_process(None, &obsidian_id)
+                .is_some(),
+            "rule enabled by remote admin should permit process"
+        );
+
+        // Remote admin CAN delete the rule and toggle mode; blocked_events remain stripped in every snapshot.
+        match engine.handle_remote_request(
+            friend_peer,
+            IpcRequest::DeleteRule {
+                token: remote_token.clone(),
+                id: rule_id,
+            },
+        ) {
+            IpcResponse::Snapshot { data } => {
+                assert!(data.blocked_events.is_empty());
+                assert!(data.config.rules.is_empty());
+            }
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
+
+        match engine.handle_remote_request(
+            friend_peer,
+            IpcRequest::SetMode {
+                token: remote_token,
+                mode: EnforcementMode::Disabled,
+            },
+        ) {
+            IpcResponse::Snapshot { data } => {
+                assert!(data.blocked_events.is_empty());
+                assert_eq!(data.config.mode, EnforcementMode::Disabled);
+            }
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

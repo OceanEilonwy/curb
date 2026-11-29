@@ -369,6 +369,25 @@ impl LocalStandardRuntime {
                     cfg.rules.insert(0, rule);
                 }
             }),
+            IpcRequest::AddLocalRule { mut rule } => {
+                rule.enabled = false;
+                let mut guard = self.state.lock().unwrap();
+                if guard.config.rules.iter().any(|r| r.id == rule.id) {
+                    return IpcResponse::Error {
+                        message: "Cannot modify an existing rule without unlocking.".into(),
+                    };
+                }
+                guard.config.rules.insert(0, rule);
+                if let Err(e) = save_config(&guard.data_dir, &guard.config) {
+                    return IpcResponse::Error {
+                        message: format!("Failed to save config: {e}"),
+                    };
+                }
+                drop(guard);
+                IpcResponse::Snapshot {
+                    data: self.snapshot(is_standard_mode_configured()),
+                }
+            }
             IpcRequest::DeleteRule { token, id } => {
                 self.mutate(&token, |cfg| cfg.rules.retain(|r| r.id != id))
             }
@@ -532,4 +551,76 @@ async fn handle_proxy_conn(
 /// Configures per-user desktop proxy settings via the active `DesktopIntegration` adaptor.
 fn set_windows_user_proxy(enable: bool) {
     crate::elevate::set_user_proxy(enable, LOCAL_PROXY_PORT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curb_core::config::{ExecutableMatcher, NetworkPolicy, Rule, SubprocessPolicy};
+
+    #[test]
+    fn local_standard_runtime_add_local_rule_forces_disabled_persists_and_rejects_overwrite() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("curb-local-mode-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let runtime = LocalStandardRuntime {
+            state: Arc::new(Mutex::new(LocalEngineState {
+                data_dir: dir.clone(),
+                config: Config::default(),
+                auth: None,
+                sessions: SessionManager::default(),
+                blocked_events: VecDeque::with_capacity(MAX_BLOCKED_HISTORY),
+                proxy_started: false,
+            })),
+            rt_handle: rt.handle().clone(),
+        };
+
+        let rule_id = Uuid::new_v4();
+        let make_rule = |enabled: bool| Rule {
+            id: rule_id,
+            name: "Spotify".into(),
+            enabled,
+            matcher: ExecutableMatcher::Hash {
+                sha256: "123456".into(),
+                filename_hint: "spotify".into(),
+            },
+            network: NetworkPolicy::default(),
+            subprocesses: SubprocessPolicy::SameSignerOrDir,
+            exe_hint: "spotify".into(),
+            exe_path: Some("/usr/bin/spotify".into()),
+            playtime_limit: None,
+            created_at: Utc::now(),
+        };
+
+        // Even when passed enabled=true, AddLocalRule forces enabled=false without requiring unlock.
+        match runtime.handle_request(IpcRequest::AddLocalRule {
+            rule: make_rule(true),
+        }) {
+            IpcResponse::Snapshot { data } => {
+                assert_eq!(data.config.rules.len(), 1);
+                assert_eq!(data.config.rules[0].id, rule_id);
+                assert!(!data.config.rules[0].enabled);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // Persisted to disk with enabled=false.
+        let on_disk = load_config(&dir).unwrap();
+        assert_eq!(on_disk.rules.len(), 1);
+        assert!(!on_disk.rules[0].enabled);
+
+        // Overwriting an existing rule ID without unlocking is rejected.
+        assert!(matches!(
+            runtime.handle_request(IpcRequest::AddLocalRule {
+                rule: make_rule(true),
+            }),
+            IpcResponse::Error { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

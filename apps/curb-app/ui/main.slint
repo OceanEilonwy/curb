@@ -186,6 +186,7 @@ export component MainWindow inherits Window {
     in property <bool> prompt-busy: false;
 
     // Remote admin & sync properties
+    in property <bool> is-managing-remote: false;
     in property <string> active-device-name: "Curb";
     in property <[RemoteDeviceItem]> remote-devices: [];
     in-out property <bool> device-menu-open: false;
@@ -209,6 +210,7 @@ export component MainWindow inherits Window {
     callback tab-selected(int);
     callback open-allow-sheet();
     callback select-device(string);
+    callback disconnect-remote-device();
     callback connect-friend-clicked();
     callback rename-device-clicked();
     callback add-friend-admin-clicked();
@@ -616,8 +618,8 @@ export component MainWindow inherits Window {
                                         }
                                     }
 
-                                    // Blocked Tab
-                                    Rectangle {
+                                    // Blocked Tab (local PC only — hidden for remote admins for privacy)
+                                    if !root.is-managing-remote: Rectangle {
                                         horizontal-stretch: 1;
                                         border-radius: 6px;
                                         background: root.active-tab == 1 ? Theme.surface : transparent;
@@ -916,6 +918,7 @@ export component MainWindow inherits Window {
                 if root.active-tab == 0: AllowedView {
                     vertical-stretch: 1;
                     unlocked: root.unlocked;
+                    is-managing-remote: root.is-managing-remote;
                     steam-icon: root.steam-icon;
                     steam-has-icon: root.steam-has-icon;
                     steam-enabled: root.steam-enabled;
@@ -959,8 +962,9 @@ export component MainWindow inherits Window {
                     reset-rule-playtime(id) => { root.reset-rule-playtime(id); }
                 }
 
-                if root.active-tab == 1: BlockedView {
+                if root.active-tab == 1 && !root.is-managing-remote: BlockedView {
                     vertical-stretch: 1;
+                    unlocked: root.unlocked;
                     events: root.blocked-events;
                     any-allowing: root.any-allowing-blocked;
                     allow-event(id) => { root.allow-blocked-event(id); }
@@ -969,6 +973,7 @@ export component MainWindow inherits Window {
                 if root.active-tab == 2: SettingsView {
                     vertical-stretch: 1;
                     unlocked: root.unlocked;
+                    is-managing-remote: root.is-managing-remote;
                     password-configured: root.password-configured;
                     has-any-admin: root.has-any-admin;
                     is-full-service: root.is-full-service;
@@ -1013,6 +1018,7 @@ export component MainWindow inherits Window {
                     remove-friend-admin(id) => { root.remove-friend-admin(id); }
                     save-relay-config(url, b) => { root.save-relay-config(url, b); }
                     retry-relay-connection => { root.retry-relay-connection(); }
+                    disconnect-remote-device => { root.disconnect-remote-device(); }
                 }
 
                 // Sticky Footer on Allowed Tab
@@ -1042,7 +1048,15 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                         }
 
-                        Rectangle {
+                        if root.is-managing-remote: Text {
+                            horizontal-stretch: 0;
+                            text: "Apps are added locally on this PC";
+                            color: Theme.text-muted;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                        }
+
+                        if !root.is-managing-remote: Rectangle {
                             horizontal-stretch: 0;
                             height: 34px;
                             border-radius: 8px;
@@ -1054,22 +1068,18 @@ export component MainWindow inherits Window {
                             opacity: (root.locking || root.hiding-to-tray) ? 0.60 : 1.0;
 
                             HorizontalLayout {
-                                padding-left: root.unlocked ? 16px : 14px;
-                                padding-right: root.unlocked ? 16px : 14px;
+                                padding-left: 14px;
+                                padding-right: 14px;
                                 spacing: 6px;
                                 cross-axis-alignment: center;
 
-                                if root.unlocked: PlusIcon {
-                                    color: #ffffff;
+                                PlusIcon {
+                                    color: root.unlocked ? #ffffff : Theme.text;
                                     size: 13px;
                                 }
-                                if !root.unlocked: LockIcon {
-                                    color: Theme.text-sec;
-                                    size: 12px;
-                                }
                                 Text {
-                                    text: root.unlocked ? "Allow App or Game" : "Unlock to Allow App";
-                                    color: root.unlocked ? #ffffff : Theme.text-sec;
+                                    text: root.unlocked ? "Allow App or Game" : "Add App or Game";
+                                    color: root.unlocked ? #ffffff : Theme.text;
                                     font-size: 12px;
                                     font-weight: 600;
                                     vertical-alignment: center;
@@ -1090,6 +1100,7 @@ export component MainWindow inherits Window {
             if root.screen == 3: AllowAppSheet {
                 width: 100%;
                 height: 100%;
+                unlocked: root.unlocked;
                 source-tab <=> root.picker-tab;
                 search-text <=> root.picker-search;
                 show-background: root.picker-show-bg;

@@ -178,6 +178,12 @@ pub enum IpcRequest {
         token: String,
         rule: Rule,
     },
+    /// Local-only: adds a new app rule without an admin session token.
+    /// Always forced to `enabled = false` (blocked / pending admin approval) and
+    /// never overwrites an existing rule. Rejected over remote P2P.
+    AddLocalRule {
+        rule: Rule,
+    },
     DeleteRule {
         token: String,
         id: Uuid,
@@ -494,5 +500,40 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].app_name, "AppC");
         assert_eq!(events[1].app_name, "AppA");
+    }
+
+    #[test]
+    fn add_local_rule_request_roundtrips_json() {
+        use crate::config::{ExecutableMatcher, NetworkPolicy, SubprocessPolicy};
+
+        let id = Uuid::new_v4();
+        let req = IpcRequest::AddLocalRule {
+            rule: Rule {
+                id,
+                name: "Signal".into(),
+                enabled: false,
+                matcher: ExecutableMatcher::Hash {
+                    sha256: "abc123".into(),
+                    filename_hint: "signal-desktop".into(),
+                },
+                network: NetworkPolicy::default(),
+                subprocesses: SubprocessPolicy::SameSignerOrDir,
+                exe_hint: "signal-desktop".into(),
+                exe_path: Some("/usr/bin/signal-desktop".into()),
+                playtime_limit: None,
+                created_at: Utc::now(),
+            },
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""op":"add_local_rule""#));
+        let parsed: IpcRequest = serde_json::from_str(&json).unwrap();
+        match parsed {
+            IpcRequest::AddLocalRule { rule } => {
+                assert_eq!(rule.id, id);
+                assert_eq!(rule.name, "Signal");
+                assert!(!rule.enabled);
+            }
+            other => panic!("expected AddLocalRule, got {other:?}"),
+        }
     }
 }

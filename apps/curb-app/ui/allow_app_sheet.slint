@@ -273,6 +273,7 @@ component SteamGameRow inherits Rectangle {
 }
 
 export component AllowAppSheet inherits Rectangle {
+    in property <bool> unlocked: true;
     // 0 = Running Apps, 1 = Steam Games
     in-out property <int> source-tab: 0;
     in-out property <string> search-text: "";
@@ -382,7 +383,7 @@ export component AllowAppSheet inherits Rectangle {
 
                         Text {
                             horizontal-stretch: 1;
-                            text: "Allow an App or Game";
+                            text: root.unlocked ? "Allow an App or Game" : "Add an App or Game";
                             color: Theme.text;
                             font-size: 14px;
                             font-weight: 600;
@@ -514,6 +515,13 @@ export component AllowAppSheet inherits Rectangle {
                             color: Theme.text-muted;
                             size: 14px;
                         }
+                    }
+
+                    if !root.unlocked: Text {
+                        text: "Apps you add stay off (blocked) until an admin turns them on. Remote admins never see your process list.";
+                        color: Theme.text-sec;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
                     }
                 }
             }
@@ -778,7 +786,9 @@ export component AllowAppSheet inherits Rectangle {
 
                     Text {
                         horizontal-stretch: 1;
-                        text: "Select an app above to allow it online";
+                        text: root.unlocked
+                            ? "Select an app above to allow it online"
+                            : "Select an app above to add it (off until approved)";
                         color: Theme.text-sec;
                         font-size: 12px;
                         vertical-alignment: center;
@@ -1106,10 +1116,10 @@ export component AllowAppSheet inherits Rectangle {
 
                                 Text {
                                     text: root.saving
-                                        ? "Allowing…"
+                                        ? (root.unlocked ? "Allowing…" : "Adding…")
                                         : root.inspecting-selected
                                         ? "Verifying…"
-                                        : ("Allow " + root.selected-name);
+                                        : ((root.unlocked ? "Allow " : "Add ") + root.selected-name);
                                     color: #ffffff;
                                     font-size: 12px;
                                     font-weight: 600;

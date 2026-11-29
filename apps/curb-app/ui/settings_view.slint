@@ -5,6 +5,7 @@ import { CurbCheckbox, CurbInput, CurbScrollView, CurbSwitch, ReadOnlyStatusPill
 
 export component SettingsView inherits CurbScrollView {
     in property <bool> unlocked: false;
+    in property <bool> is-managing-remote: false;
     in property <bool> password-configured: true;
     in property <bool> has-any-admin: true;
     in property <bool> is-full-service: true;
@@ -57,6 +58,7 @@ export component SettingsView inherits CurbScrollView {
     callback remove-friend-admin(string);
     callback save-relay-config(string, bool);
     callback retry-relay-connection();
+    callback disconnect-remote-device();
 
     content-padding: 16px;
     content-spacing: 12px;
@@ -112,7 +114,7 @@ export component SettingsView inherits CurbScrollView {
                 }
             }
 
-            if !root.is-full-service: Rectangle {
+            if !root.is-full-service && !root.is-managing-remote: Rectangle {
                 horizontal-stretch: 0;
                 height: 30px;
                 border-radius: 8px;
@@ -763,6 +765,23 @@ export component SettingsView inherits CurbScrollView {
                 }
             }
 
+            Rectangle {
+                border-radius: 8px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: 9px;
+                    Text {
+                        text: "Privacy: remote admins cannot see running processes, installed games, or blocked history, and cannot add apps. You add apps locally (off by default) and admins only configure added apps.";
+                        color: Theme.text-sec;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
             if root.is-full-service && root.relay-status != "disabled": Rectangle {
                 border-radius: 8px;
                 background: root.relay-status == "connected" ? Theme.green-soft
@@ -882,47 +901,110 @@ export component SettingsView inherits CurbScrollView {
                 }
             }
 
-            Rectangle {
-                height: 1px;
-                background: Theme.border;
-            }
-
-            HorizontalLayout {
-                spacing: 8px;
-                cross-axis-alignment: center;
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: "Have an invite link from a friend?";
-                    color: Theme.text-muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
+            if root.is-managing-remote: VerticalLayout {
+                spacing: 10px;
 
                 Rectangle {
-                    horizontal-stretch: 0;
-                    height: 28px;
-                    border-radius: 8px;
-                    background: conn-fr-ta.has-hover ? Theme.card-hover : Theme.sub;
-                    border-width: 1px;
-                    border-color: Theme.border;
+                    height: 1px;
+                    background: Theme.border;
+                }
 
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        cross-axis-alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
                         Text {
-                            text: "Connect";
+                            text: "Disconnect from " + root.device-name;
                             color: Theme.text;
                             font-size: 12px;
                             font-weight: 600;
-                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "Remove this device from your switcher";
+                            color: Theme.text-muted;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
                         }
                     }
 
-                    conn-fr-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.connect-friend-clicked(); }
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        height: 28px;
+                        border-radius: 8px;
+                        background: disc-ta.has-hover ? Theme.red-soft : Theme.sub;
+                        border-width: 1px;
+                        border-color: Theme.red-text;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: "Disconnect";
+                                color: Theme.red-text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        disc-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.disconnect-remote-device(); }
+                        }
+                    }
+                }
+            }
+
+            if !root.is-managing-remote: VerticalLayout {
+                spacing: 10px;
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Have an invite link from a friend?";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        height: 28px;
+                        border-radius: 8px;
+                        background: conn-fr-ta.has-hover ? Theme.card-hover : Theme.sub;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: "Connect";
+                                color: Theme.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        conn-fr-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.connect-friend-clicked(); }
+                        }
                     }
                 }
             }
@@ -1257,7 +1339,7 @@ export component SettingsView inherits CurbScrollView {
                         }
                     }
 
-                    if root.is-full-service: VerticalLayout {
+                    if root.is-full-service && !root.is-managing-remote: VerticalLayout {
                         spacing: 10px;
                         Rectangle { height: 1px; background: Theme.border; }
 

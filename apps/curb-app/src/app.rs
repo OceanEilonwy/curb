@@ -564,6 +564,9 @@ fn wire_callbacks(win: &MainWindow, gen_id: u64) {
     win.on_select_device(move |id| {
         with_controller(gen_id, |c| c.handle_select_device(&id))
     });
+    win.on_disconnect_remote_device(move || {
+        with_controller(gen_id, |c| c.handle_disconnect_remote_device())
+    });
     win.on_connect_friend_clicked(move || {
         with_controller(gen_id, |c| c.handle_connect_friend_clicked())
     });
@@ -764,6 +767,16 @@ impl AppController {
 
         // Remote devices, friendly device name, admins, and relay status
         let active_remote = self.backend.active_remote_peer();
+        let is_managing_remote = active_remote.is_some();
+        win.set_is_managing_remote(is_managing_remote);
+        if is_managing_remote {
+            if win.get_active_tab() == 1 {
+                win.set_active_tab(0);
+            }
+            if win.get_screen() == 3 {
+                win.set_screen(2);
+            }
+        }
         let saved_peers = self.backend.saved_remote_peers();
         if active_remote.is_none() {
             let trimmed = snap.remote_status.device_name.trim();
@@ -1854,6 +1867,42 @@ impl AppController {
         });
     }
 
+    fn add_local_rule(&mut self, rule: Rule, close_sheet_on_ok: bool) {
+        let id = rule.id;
+        let name = rule.name.clone();
+        self.busy_rules.insert(id);
+        if close_sheet_on_ok {
+            self.saving_rule = true;
+        }
+        self.sync_all();
+
+        let gen_id = self.gen_id;
+        let backend = self.backend.clone();
+        self.backend.spawn(async move {
+            let res = backend.add_local_rule(rule).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(gen_id, |c| {
+                    c.busy_rules.remove(&id);
+                    c.saving_rule = false;
+                    match res {
+                        Ok(snap) => {
+                            c.snapshot = Some(snap);
+                            if close_sheet_on_ok {
+                                if let Some(w) = c.window() {
+                                    w.set_screen(2);
+                                    w.set_active_tab(0);
+                                }
+                            }
+                            c.show_toast(format!("Added {name} (off until an admin turns it on)"));
+                        }
+                        Err(e) => c.show_toast(e),
+                    }
+                    c.sync_all();
+                });
+            });
+        });
+    }
+
     fn handle_delete_rule(&mut self, id_str: &str) {
         let Some(tok) = self.require_token() else {
             return;
@@ -1926,9 +1975,10 @@ impl AppController {
     }
 
     fn handle_allow_blocked(&mut self, id_str: &str) {
-        let Some(tok) = self.require_token() else {
+        if self.backend.active_remote_peer().is_some() {
+            self.show_toast("Remote admins cannot view or add blocked apps");
             return;
-        };
+        }
         if self.allowing_blocked.is_some() {
             return;
         }
@@ -1943,6 +1993,9 @@ impl AppController {
         };
 
         if ev.is_steam_community {
+            let Some(tok) = self.require_token() else {
+                return;
+            };
             self.allowing_blocked = Some(ev.id);
             let mut next_steam = steam;
             next_steam.enabled = true;
@@ -2206,8 +2259,8 @@ impl AppController {
     // ---------- Allow App Picker Actions ----------
 
     fn open_allow_sheet(&mut self) {
-        if self.require_token().is_none() {
-            self.pending_open_allow = true;
+        if self.backend.active_remote_peer().is_some() {
+            self.show_toast("Remote admins cannot add apps — have the user add them locally");
             return;
         }
         self.enter_allow_sheet();
@@ -2601,7 +2654,28 @@ impl AppController {
         self.token = None;
         if let Some(win) = self.window() {
             win.set_relay_url(SharedString::default());
+            if self.backend.active_remote_peer().is_some() {
+                if win.get_active_tab() == 1 {
+                    win.set_active_tab(0);
+                }
+                if win.get_screen() == 3 {
+                    win.set_screen(2);
+                }
+            }
         }
+        self.refresh_snapshot();
+    }
+
+    fn handle_disconnect_remote_device(&mut self) {
+        let Some(removed) = self.backend.disconnect_active_remote_peer() else {
+            return;
+        };
+        self.token = None;
+        if let Some(win) = self.window() {
+            win.set_relay_url(SharedString::default());
+            win.set_active_tab(0);
+        }
+        self.show_toast(format!("Disconnected from {}", removed.name));
         self.refresh_snapshot();
     }
 
@@ -2789,9 +2863,10 @@ impl AppController {
     }
 
     fn handle_confirm_allow(&mut self) {
-        let Some(tok) = self.require_token() else {
+        if self.backend.active_remote_peer().is_some() {
+            self.show_toast("Remote admins cannot add apps — have the user add them locally");
             return;
-        };
+        }
         let Some(win) = self.window() else { return };
         let Some(sel) = self.selected_summary() else {
             return;
@@ -2852,10 +2927,11 @@ impl AppController {
             }
         };
 
+        let is_unlocked = self.token.is_some();
         let rule = Rule {
             id: Uuid::new_v4(),
             name: sel.name,
-            enabled: true,
+            enabled: is_unlocked,
             matcher,
             network: NetworkPolicy {
                 allow_tcp,
@@ -2873,7 +2949,11 @@ impl AppController {
             created_at: Utc::now(),
         };
 
-        self.upsert_rule(tok, rule, true);
+        if let Some(tok) = self.token.clone() {
+            self.upsert_rule(tok, rule, true);
+        } else {
+            self.add_local_rule(rule, true);
+        }
     }
 
     fn handle_toggle_global_playtime_limits(&mut self) {

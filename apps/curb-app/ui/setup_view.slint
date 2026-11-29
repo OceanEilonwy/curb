@@ -427,6 +427,24 @@ export component SetupView inherits Rectangle {
                                 wrap: word-wrap;
                             }
                         }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            cross-axis-alignment: center;
+
+                            CheckIcon {
+                                color: Theme.green-text;
+                                size: 13px;
+                            }
+                            Text {
+                                text: "Private by design · friends cannot see your running processes, games, or blocked history, and cannot add apps";
+                                color: Theme.green-text;
+                                font-size: 12px;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                 }
 

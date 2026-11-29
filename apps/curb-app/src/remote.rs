@@ -95,7 +95,6 @@ impl RemotePeerStore {
         false
     }
 
-    #[allow(dead_code)]
     pub fn remove_peer(&mut self, id: Uuid) -> bool {
         let before = self.peers.len();
         self.peers.retain(|p| p.id != id);
@@ -134,4 +133,38 @@ fn default_user_config_dir() -> PathBuf {
         return PathBuf::from(home).join(".config").join("curb");
     }
     std::env::temp_dir().join("curb-client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_peer_store_upsert_rename_remove_persists_across_reload() {
+        let dir = std::env::temp_dir().join(format!("curb-remote-store-{}", Uuid::new_v4()));
+        let mut store = RemotePeerStore::load_from(dir.clone());
+        assert!(store.peers().is_empty());
+
+        let peer = store.upsert_peer(
+            "Jordan's PC".into(),
+            "peer-hex-1".into(),
+            "https://relay.example".into(),
+        );
+        assert_eq!(store.peers().len(), 1);
+        assert!(store.rename_peer(peer.id, "Jordan Desktop"));
+
+        // Reload from disk and verify rename persisted.
+        let mut reloaded = RemotePeerStore::load_from(dir.clone());
+        assert_eq!(reloaded.peers().len(), 1);
+        assert_eq!(reloaded.find_by_id(peer.id).unwrap().name, "Jordan Desktop");
+
+        // Disconnect / remove peer and verify removal persists.
+        assert!(reloaded.remove_peer(peer.id));
+        assert!(reloaded.peers().is_empty());
+
+        let after_remove = RemotePeerStore::load_from(dir.clone());
+        assert!(after_remove.peers().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

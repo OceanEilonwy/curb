@@ -72,7 +72,7 @@ export component UnlockModal inherits Rectangle {
                     text: root.password-configured
                         ? "Needed to change allowed apps or pause protection."
                         : root.has-any-admin
-                        ? "No local password is set on this PC. Ask a remote friend admin to unlock or adjust settings."
+                        ? "No local password is set on this PC. Ask a remote friend admin to turn apps on or adjust settings — you can still add apps locally (off until approved)."
                         : "For a friend acting locally on this PC. Most people prefer inviting a remote friend admin instead.";
                     color: Theme.text-sec;
                     font-size: 12px;
