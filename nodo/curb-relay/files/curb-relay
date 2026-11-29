@@ -1,0 +1,30 @@
+#!/bin/sh
+# Adapts monokulo-nodo's NODO_* settings and data directory ($HOME) onto curb-relay's CLI.
+set -eu
+
+die() {
+	echo "curb-relay launcher: $*" >&2
+	exit 1
+}
+
+[ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME is not the data directory"
+
+if [ "${NODO_ENABLE_BACKUP:-true}" = "false" ]; then
+	set -- --no-backup "$@"
+else
+	mkdir -p "$HOME/backups"
+	set -- --backup-dir "$HOME/backups" "$@"
+fi
+
+if [ -n "${NODO_MAX_BACKUP_BYTES:-}" ]; then
+	case $NODO_MAX_BACKUP_BYTES in
+	*[!0-9]*) die "max_backup_bytes must be a positive integer" ;;
+	esac
+	set -- --max-backup-bytes "$NODO_MAX_BACKUP_BYTES" "$@"
+fi
+
+for name in $(env | sed -n 's/^\(NODO_[A-Z0-9_]*\)=.*/\1/p'); do
+	unset "$name"
+done
+
+exec "$(dirname "$0")/../libexec/curb-relay" "$@"

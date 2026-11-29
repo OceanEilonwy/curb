@@ -1,0 +1,21 @@
+api_version = 1
+id = "curb-relay"
+version = "@VERSION@"
+exec = [
+    "bin/curb-relay",
+    "--listen", "127.0.0.1:8443",
+]
+settings = "settings.lua"
+stop_timeout_secs = 10
+health = { http = { url = "http://127.0.0.1:8443/health" } }
+
+[storage]
+# E2E-encrypted offline settings backup blobs (ciphertext only; clients encrypt before upload).
+encrypted = true
+size_mib = 64
+
+[[web]]
+name = "relay"
+upstream = "127.0.0.1:8443"
+suggested_subdomain = "curb"
+multi_address = true
